@@ -25,6 +25,7 @@
 #include <cstring>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 #include "jamn_engine/note_crossing.h"
@@ -62,6 +63,10 @@ struct Outcome {
     std::uint64_t peerEvents = 0;
     std::uint64_t controlPackets = 0;
     std::size_t stuck = 0;
+    // Held by an occupancy that has since ended. Not stuck - their note-off
+    // left with them - but reported rather than dropped, so a run that
+    // excuses a pile of them cannot look identical to a clean one.
+    std::size_t heldByDeparted = 0;
     bool everConnected = false;
 };
 
@@ -97,7 +102,11 @@ int RunPeer(bool isHost, std::uint16_t port, std::int64_t playMs, std::int64_t d
     // about a handshake this checkpoint does not run.
     runtime.SetControlPacketCallback([&outcome](PeerId, jamn::core::ByteReader&) { ++outcome.controlPackets; });
 
-    std::set<std::pair<PeerId, std::uint8_t>> held;
+    // Keyed on the occupancy as well as the link id, because the id can be
+    // handed back to the next joiner. Without the generation a rejoin both
+    // inflates the count (the last occupant's note-on never clears) and
+    // deflates it (their tail note-off erases the new occupant's held note).
+    std::set<std::tuple<PeerId, std::uint32_t, std::uint8_t>> held;
     std::int64_t nextNoteOnUs = startUs;
     bool haveHeldNote = false;
     std::int64_t heldUntilUs = 0;
@@ -155,7 +164,7 @@ int RunPeer(bool isHost, std::uint16_t port, std::int64_t playMs, std::int64_t d
         for (std::size_t slot = 0; slot < PeerRuntime::kMaxPeers; ++slot) {
             while (runtime.crossing().Consume(slot, note)) {
                 ++outcome.delivered;
-                const auto key = std::make_pair(note.peer, note.event.a);
+                const auto key = std::make_tuple(note.peer, note.occupancyGen, note.event.a);
                 if (note.event.kind == NoteEventKind::kNoteOn) {
                     ++outcome.noteOns;
                     held.insert(key);
@@ -169,7 +178,25 @@ int RunPeer(bool isHost, std::uint16_t port, std::int64_t playMs, std::int64_t d
         std::this_thread::sleep_for(std::chrono::microseconds(kServiceSleepUs));
     }
 
-    outcome.stuck = held.size();
+    // A note is only stuck if whoever played it is still here. An occupancy
+    // that ended took its note-offs with it, and AudioRuntime answers a
+    // departure with an all-notes-off, so counting those would report this
+    // harness rather than the runtime.
+    for (const auto& entry : held) {
+        bool stillOccupied = false;
+        for (std::size_t slot = 0; slot < PeerRuntime::kMaxPeers; ++slot) {
+            if (runtime.PeerAt(slot) == std::get<0>(entry) &&
+                runtime.OccupancyGeneration(slot) == std::get<1>(entry)) {
+                stillOccupied = true;
+                break;
+            }
+        }
+        if (stillOccupied) {
+            ++outcome.stuck;
+        } else {
+            ++outcome.heldByDeparted;
+        }
+    }
     const PeerRuntime::Stats& stats = runtime.stats();
 
     std::printf("role=%s\n", isHost ? "host" : "client");
@@ -180,6 +207,7 @@ int RunPeer(bool isHost, std::uint16_t port, std::int64_t playMs, std::int64_t d
     std::printf("note_ons=%llu\n", static_cast<unsigned long long>(outcome.noteOns));
     std::printf("note_offs=%llu\n", static_cast<unsigned long long>(outcome.noteOffs));
     std::printf("stuck=%llu\n", static_cast<unsigned long long>(outcome.stuck));
+    std::printf("held_by_departed=%llu\n", static_cast<unsigned long long>(outcome.heldByDeparted));
     std::printf("control_packets=%llu\n", static_cast<unsigned long long>(outcome.controlPackets));
     std::printf("deduped=%llu\n", static_cast<unsigned long long>(stats.notesDeduped));
     std::printf("crossing_drops=%llu\n", static_cast<unsigned long long>(stats.notesDroppedAtCrossing));

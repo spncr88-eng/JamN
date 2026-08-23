@@ -103,6 +103,16 @@ public:
     // NetThread::Stop()'s join.
     bool TakeBlockTiming(BlockTiming& out) const;
 
+    // Frames delivered so far, readable while the device is open - unlike
+    // everything TakeBlockTiming reports. Exists so a run can be bounded
+    // by frames rather than by wall-clock: a device that does not pace
+    // (ALSA's `null` plugin, and anything built on it) free-runs, so a
+    // millisecond hold bounds only how much it writes, not how much it
+    // renders.
+    std::int64_t framesDelivered() const noexcept {
+        return framesPublished_.load(std::memory_order_relaxed);
+    }
+
 private:
     void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
                                            int numInputChannels,
@@ -141,6 +151,12 @@ private:
     std::array<char, 32> startedTypeName_{};
     int startedOutputLatency_ = -1;
     std::int64_t frames_ = 0;
+    // frames_ republished for readers on other threads. A relaxed store of
+    // an int64 is lock-free and allocation-free, so it is legal inside the
+    // callback's RealtimeScope - same shape as sampleRate_/blockSize_.
+    static_assert(std::atomic<std::int64_t>::is_always_lock_free,
+                  "framesDelivered() is read from the message thread while the audio thread stores");
+    std::atomic<std::int64_t> framesPublished_{0};
     std::int64_t firstEntryNs_ = 0;
     std::int64_t lastEntryNs_ = 0;
     // Cleared at every device start, so the interval spanning a restart is

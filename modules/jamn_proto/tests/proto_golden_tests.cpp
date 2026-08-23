@@ -21,6 +21,7 @@
 #include "jamn_proto/note_burst.h"
 #include "jamn_proto/note_event.h"
 #include "jamn_proto/packet_header.h"
+#include "jamn_proto/peer_joined.h"
 #include "jamn_proto/session_config.h"
 
 using namespace jamn::core;
@@ -117,9 +118,22 @@ TEST_CASE("golden: Hello matches its committed vector", "[proto][golden][fast]")
 
 TEST_CASE("golden: SessionConfig matches its committed vector", "[proto][golden][fast]") {
     SessionConfig c;
+    // Every field nonzero, and peerId deliberately byte-asymmetric: a
+    // sample of all zeroes past syncMode would pin the body's length but
+    // neither its field order nor its endianness.
     c.syncMode = 5;
+    c.peerId = 0x0102;
+    c.negotiatedMinor = 3;
     RequireMatchesGolden(
         "session_config.bin", [&](ByteWriter& w) { return EncodeSessionConfig(c, w); }, 16);
+}
+
+TEST_CASE("golden: PeerJoined matches its committed vector", "[proto][golden][fast]") {
+    PeerJoined p;
+    p.peerId = 0x0102;
+    p.negotiatedMinor = 3;
+    RequireMatchesGolden(
+        "peer_joined.bin", [&](ByteWriter& w) { return EncodePeerJoined(p, w); }, 16);
 }
 
 TEST_CASE("golden: Leave matches its committed vector", "[proto][golden][fast]") {

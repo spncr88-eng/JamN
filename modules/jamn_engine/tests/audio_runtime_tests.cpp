@@ -8,7 +8,28 @@
 // `ctest -R` matches test names and never tags, and exits 0 on an empty
 // selection. The accept command is:
 //
-//     ctest --preset core-only -R 'audio_runtime'   -> 16 tests
+//     ctest --preset core-only -R 'audio_runtime'   -> 24 tests
+//
+// 24 under `linux-ninja` too, checked rather than assumed: everything here
+// is `fast`, and `fast` must hold the same list under both presets. A count
+// that differed between them would mean a case had picked up a JUCE-linking
+// dependency, not that the number needed a footnote.
+//
+// No `[!shouldfail]` case remains here, or anywhere under `modules/`. The
+// last one pinned the leave-and-rejoin bug at the end of this file and came
+// off with the fix, which is the only correct fate for an inverted test.
+//
+// **Any assertion about observed transit, or about the gap between a note
+// arriving and being drained, needs the two sides interleaved.** The
+// RunUntil-then-BlocksUntil shape most cases here use runs the net side to
+// completion and only then replays the audio blocks from an earlier
+// steadyNs, which collapses that gap to nothing: the transit comes out at
+// ~1ms however slow the link is. Cases that only care about a note arriving
+// at all are fine with it; one that measures timing is measuring the
+// harness. See the recycled-link-id case for the interleaved shape. This is
+// the third distinct way a sim test here can pass while proving nothing -
+// the other two are the missing block period, noted at the "first remote
+// note" case below, and the `ctest -R` name/tag rule above.
 //
 // What these cannot cover is the last hop: turning a returned Note into
 // sound needs jamn_dsp, which this module has no edge to on purpose. That
@@ -29,6 +50,7 @@
 #include "jamn_proto/note_event.h"
 
 using jamn::engine::AudioRuntime;
+using jamn::engine::JitterBuffer;
 using jamn::engine::PeerRuntime;
 using jamn::net::LinkConfig;
 using jamn::net::PeerId;
@@ -204,9 +226,12 @@ TEST_CASE("audio_runtime drives Clock 2 from the block pair it is given", "[audi
 }
 
 TEST_CASE("audio_runtime flushes a peer's queue and silences it on a clock re-lock", "[audio_runtime]") {
-    // Driven through EventScheduler directly: a re-lock needs ClockSync to
-    // see a discontinuity larger than its threshold, which a clean sim link
-    // will not produce on demand. What matters here is the policy itself.
+    // Driven through EventScheduler directly, to isolate the policy from
+    // whatever it takes to provoke a re-lock. This used to say a clean sim
+    // link will not produce one on demand; it will, by moving the far end's
+    // clock past the threshold mid-run, and the last case in this file now
+    // does exactly that with a real PeerRuntime. Both are worth having: that
+    // one proves the branch runs end to end, this one pins what it does.
     jamn::engine::EventScheduler scheduler;
     constexpr PeerId kPeer = 7;
 
@@ -235,6 +260,62 @@ TEST_CASE("audio_runtime flushes a peer's queue and silences it on a clock re-lo
     }
     REQUIRE(flushedPeerEvents == 0);
     REQUIRE(otherPeerEvents == 1);
+}
+
+TEST_CASE("audio_runtime shrinks a quiet peer's playout target from being serviced alone, with no new events",
+          "[audio_runtime]") {
+    // Grown directly through the scheduler, the same shape as the re-lock
+    // case above - a full net simulation is not needed to prove Service's
+    // own maintenance call does the rest. kPeer holds no PeerRuntime slot,
+    // so a null runtime is deliberate: only AdvanceShrinkClocks's per-block
+    // sweep is under test, not identity or occupancy tracking.
+    AudioSide side;
+    constexpr PeerId kPeer = 5;
+
+    REQUIRE_FALSE(
+        side.audio.scheduler().ScheduleRemoteEvent(kPeer, NoteOn(60), /*eventSessionTimeUs=*/0, /*nowUs=*/40'000));
+    const std::int64_t grown = side.audio.scheduler().JitterBufferFor(kPeer).PlayoutTargetUs(40'000);
+    REQUIRE(grown > 30'000);
+
+    std::array<AudioRuntime::Note, AudioRuntime::kMaxNotesPerBlock> buffer;
+    // Services blocks until steadyNs has gone strictly past targetNs, then
+    // one further block so a serviced call's own nowUs is past it too - the
+    // loop's exit test alone only guarantees steadyNs > targetNs, not that
+    // anything was serviced there.
+    auto serviceUntilPast = [&](std::int64_t targetNs) {
+        while (side.steadyNs <= targetNs) {
+            side.audio.Service(nullptr, side.frames, side.steadyNs, buffer.data(), buffer.size());
+            side.frames += kBlockFrames;
+            side.steadyNs += kBlockNs;
+        }
+        side.audio.Service(nullptr, side.frames, side.steadyNs, buffer.data(), buffer.size());
+        side.frames += kBlockFrames;
+        side.steadyNs += kBlockNs;
+    };
+
+    // First interval burns the late event's owed grace - no shrink yet,
+    // same as a direct PlayoutTargetUs caller (jitter_buffer_tests.cpp's
+    // "does not shrink while grace is owed" case).
+    std::int64_t targetUs = 40'000 + JitterBuffer::kShrinkIntervalUs;
+    serviceUntilPast(targetUs * 1000);
+    REQUIRE(side.audio.scheduler().JitterBufferIfPresent(kPeer)->CurrentTargetUs() == grown);
+
+    // N further intervals, N shrink steps - the accept criterion in
+    // end-to-end form, and deliberately bounded rather than run to full
+    // decay: lengthening this toward the floor would make a pass depend on
+    // simulating minutes of sim time, the same hazard the leave-and-rejoin
+    // case above warns against for its own target assertion.
+    constexpr int kSteps = 4;
+    std::int64_t previous = grown;
+    for (int step = 0; step < kSteps; ++step) {
+        targetUs += JitterBuffer::kShrinkIntervalUs;
+        serviceUntilPast(targetUs * 1000);
+        const std::int64_t current = side.audio.scheduler().JitterBufferIfPresent(kPeer)->CurrentTargetUs();
+        REQUIRE(current <= previous);
+        REQUIRE(previous - current <= JitterBuffer::kShrinkStepUs);
+        previous = current;
+    }
+    REQUIRE(previous < grown - 2 * JitterBuffer::kShrinkStepUs);
 }
 
 TEST_CASE("audio_runtime silences a peer that leaves, on the slot it left", "[audio_runtime]") {
@@ -282,6 +363,119 @@ TEST_CASE("audio_runtime silences a peer that leaves, on the slot it left", "[au
     side.Block(nodes.a, later);
     REQUIRE(later.empty());
     REQUIRE(side.audio.stats().peersDeparted == 1);
+}
+
+TEST_CASE("audio_runtime hands a recycled link id a fresh playout target, not the last occupant's",
+          "[audio_runtime]") {
+    // A transport recycles link ids - ENet derives one from the peer's slot
+    // index in the host's array and re-claims the slot on reconnect - so the
+    // second connection to touch any slot presents an id the scheduler has
+    // seen before. FlushPeer discards that peer's queue but keeps its learned
+    // transit statistics, so without a release the next occupant plays against
+    // whatever playout target the last one left behind. Asymmetric and both
+    // ways bad: inherit a large target and the new peer is needlessly late,
+    // inherit a small one and its genuinely slower first notes are late-dropped.
+    //
+    // SimTransport ids are node ids, so a reconnect here recycles the same id
+    // by construction - which is the production case, not a contrivance.
+    TwoNodes nodes(10);
+    AudioSide side;
+
+    // Widened before any note is played, and in both directions on purpose: a
+    // one-way widening biases ClockSync's offset estimate by half the
+    // asymmetry, which would shrink the transit `a` observes and quietly
+    // weaken the assertion below.
+    LinkConfig slow;
+    slow.delayUs = 40'000;
+    nodes.net.SetLinkConfig(0, 1, slow);
+    nodes.net.SetLinkConfig(1, 0, slow);
+
+    std::vector<AudioRuntime::Note> notes;
+
+    // Both sides stepped together, rather than RunUntil-then-BlocksUntil.
+    // That order runs the net side to completion and only then replays the
+    // audio blocks from an earlier steadyNs, which collapses a note's
+    // arrival-to-drain gap to nothing - the observed transit comes out at
+    // ~1ms however slow the link is, and every assertion below about a
+    // grown target would be measuring the harness. Interleaved, a note
+    // submitted at T is drained by the block at ~T+delay, as on a device.
+    auto runBoth = [&](std::int64_t untilUs) {
+        for (; nodes.nowUs <= untilUs; nodes.nowUs += kStepUs) {
+            nodes.a.Service(nodes.nowUs);
+            nodes.b.Service(nodes.nowUs + nodes.offsetUs);
+            nodes.net.Advance(kStepUs);
+            side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+        }
+    };
+
+    runBoth(300'000);
+    const std::size_t slot = [&] {
+        for (std::size_t index = 0; index < PeerRuntime::kMaxPeers; ++index) {
+            if (nodes.a.PeerAt(index) != PeerRuntime::kNoPeer) return index;
+        }
+        return PeerRuntime::kMaxPeers;
+    }();
+    REQUIRE(slot < PeerRuntime::kMaxPeers);
+    const PeerId departing = nodes.a.PeerAt(slot);
+
+    // A few notes across the slow link. The first is late-dropped, and a late
+    // event is what makes the target jump - the same mechanism the "note-on
+    // 10ms late" case above pins.
+    for (int index = 0; index < 4; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index)),
+                                         nodes.nowUs + nodes.offsetUs));
+        runBoth(nodes.nowUs + 100'000);
+    }
+
+    const std::int64_t staleTarget = side.audio.scheduler().JitterBufferFor(departing).PlayoutTargetUs(nodes.nowUs);
+    INFO("playout target before the departure: " << staleTarget);
+    REQUIRE(staleTarget > 30'000);
+
+    nodes.ta.Disconnect(departing);
+    // Load-bearing, not tidiness: the release is driven by AudioRuntime's
+    // polled lastPeer_ diff, so blocks have to be serviced while the slot
+    // reads kNoPeer or the departure is never observed at all. runBoth
+    // services them throughout, so this covers it.
+    runBoth(nodes.nowUs + 200'000);
+    REQUIRE(nodes.a.PeerAt(slot) == PeerRuntime::kNoPeer);
+    REQUIRE(side.audio.stats().peersDeparted == 1);
+
+    // The slot itself is gone, not merely emptied of queued events. Asked
+    // with the non-allocating accessor on purpose: JitterBufferFor here
+    // would claim a fresh slot for the departed id and mask the very thing
+    // being checked.
+    REQUIRE(side.audio.scheduler().JitterBufferIfPresent(departing) == nullptr);
+
+    LinkConfig fast;
+    fast.delayUs = 1000;
+    nodes.net.SetLinkConfig(0, 1, fast);
+    nodes.net.SetLinkConfig(1, 0, fast);
+    nodes.net.Connect(0, 1);
+    runBoth(nodes.nowUs + 300'000);
+    REQUIRE(nodes.a.PeerAt(slot) == departing);
+
+    REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(72), nodes.nowUs + nodes.offsetUs));
+    runBoth(nodes.nowUs + 100'000);
+
+    // The assertion a reader would not think of, and the one most likely to
+    // catch a wrong implementation: a value-initialised PeerState zeroes
+    // minTargetUs_, and jitter_buffer.h documents at length that a missing
+    // block-period floor drops the first remote note of every session. A
+    // release that clears state without the re-allocation path re-applying
+    // the floor resurrects that fixed bug, and the target assertion below
+    // would not see it. 2666 is what Prepare pushes down: 1e6 * 128 / 48000,
+    // truncated.
+    REQUIRE(side.audio.scheduler().JitterBufferFor(departing).MinTargetUs() == 2666);
+
+    // The bug itself. Shrink is capped at kShrinkStepUs (1ms) per
+    // kShrinkIntervalUs (2s), so a stale ~43ms target needs tens of seconds
+    // of sim time to decay on its own and this test spans well under one -
+    // a pass cannot come from decay. Keep it that way: lengthening the
+    // RunUntil calls between the departure and here moves this toward
+    // passing on unfixed code.
+    const std::int64_t freshTarget = side.audio.scheduler().JitterBufferFor(departing).PlayoutTargetUs(nodes.nowUs);
+    INFO("playout target after the rejoin: " << freshTarget);
+    REQUIRE(freshTarget < 10'000);
 }
 
 TEST_CASE("audio_runtime never returns more notes than the block has room for", "[audio_runtime]") {
@@ -433,14 +627,22 @@ TEST_CASE("audio_runtime is safe to service from a realtime scope", "[audio_runt
     {
         // Prepare is the device-start moment and stays outside; Service is
         // the per-block path and is what has to hold under the trap.
+        //
+        // 900 blocks, not 200: at kBlockNs each that is ~2.4s of steadyNs,
+        // comfortably past one JitterBuffer::kShrinkIntervalUs (2s) from the
+        // note above's jitter buffer being created near block 0.
+        // AdvanceShrinkClocks's interval-elapsed branch - the one that calls
+        // ComputeClampedTargetUs and so is the only allocation-relevant path
+        // in the new maintenance sweep - never fires below that, and 200
+        // blocks (~533ms) never reached it at all.
         jamn::core::RealtimeScope scope;
-        for (int block = 0; block < 200; ++block) {
+        for (int block = 0; block < 900; ++block) {
             side.audio.Service(&nodes.a, side.frames, side.steadyNs, buffer.data(), buffer.size());
             side.frames += kBlockFrames;
             side.steadyNs += kBlockNs;
         }
     }
-    REQUIRE(side.audio.clock().UpdateCount() == 200);
+    REQUIRE(side.audio.clock().UpdateCount() == 900);
 }
 
 // --- T6.1: local input. The accept criterion the plan states is
@@ -490,12 +692,14 @@ TEST_CASE("audio_runtime monitors local input with no session at all", "[audio_r
 }
 
 TEST_CASE("audio_runtime never hands a local note a peer's slot", "[audio_runtime]") {
-    // EventScheduler::kLocalPeerId and PeerRuntime::kNoPeer are both
-    // 0xFFFF, so a reverse lookup by peer id matches the first *empty*
-    // slot - which would route the player's own note to whatever
-    // instrument is on that strip, and make it mutable by that strip's
-    // mute and solo. This is that regression, and it needs a runtime with
-    // at least one empty slot to be able to fire at all.
+    // The regression this guards: EventScheduler::kLocalPeerId and
+    // PeerRuntime::kNoPeer shared one value (0xFFFF) until 2026-08-17, so a
+    // reverse lookup by peer id matched the first *empty* slot - which
+    // routed the player's own note to whatever instrument sat on that
+    // strip, and made it mutable by that strip's mute and solo. The values
+    // are distinct now, but this stays: it needs a runtime with at least
+    // one empty slot to be able to fire at all, and is cheap insurance
+    // against the two ever being made equal again by accident.
     TwoNodes nodes(8);
     AudioSide side;
     nodes.RunUntil(200'000);
@@ -644,4 +848,588 @@ TEST_CASE("audio_runtime silences every instrument on a panic", "[audio_runtime]
     REQUIRE(after == 1);
     REQUIRE(buffer[0].event.kind == NoteEventKind::kNoteOn);
     REQUIRE(side.audio.stats().panicsServiced == 1);
+}
+
+// This case was `[!shouldfail]` from 2026-08-20 until the fix landed later
+// the same day, pinning the bug before there was anything to pin it against.
+// It asserts a guarantee now, and the tag is gone: PeerRuntime publishes a
+// per-slot occupancy generation, and AudioRuntime diffs it alongside the id.
+TEST_CASE("audio_runtime sees a peer that leaves and rejoins one slot between two blocks",
+          "[audio_runtime]") {
+    // The departure branch is a polled diff, not an event: Service compares
+    // this block's PeerAt(slot) against lastPeer_[slot] from the previous
+    // block (audio_runtime.cpp:122). A link that leaves and returns to the
+    // same slot between two blocks therefore presents an unchanged id, so
+    // the branch never runs and the flush, the peer release and the
+    // all-notes-off silence are all skipped for a peer that genuinely left.
+    //
+    // The inverse of the recycled-link-id case above, and deliberately so:
+    // that one services blocks throughout the empty window, which is what
+    // lets the diff observe the departure at all, and its comment records
+    // that as a precondition. This case is the same sequence with the
+    // blocks withheld, which turns the precondition into the thing tested.
+    TwoNodes nodes(11);
+    AudioSide side;
+
+    std::vector<AudioRuntime::Note> notes;
+    nodes.RunUntil(300'000);
+    side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+
+    const std::size_t slot = [&] {
+        for (std::size_t index = 0; index < PeerRuntime::kMaxPeers; ++index) {
+            if (nodes.a.PeerAt(index) != PeerRuntime::kNoPeer) return index;
+        }
+        return PeerRuntime::kMaxPeers;
+    }();
+    REQUIRE(slot < PeerRuntime::kMaxPeers);
+    const PeerId departing = nodes.a.PeerAt(slot);
+
+    // Something sounding across the departure, so the silence that goes
+    // missing has a held note to be missing for.
+    REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(64), nodes.nowUs + nodes.offsetUs));
+    nodes.RunUntil(nodes.nowUs + 100'000);
+    side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+    REQUIRE(CountOfKind(notes, NoteEventKind::kNoteOn) == 1);
+
+    // Three more notes published and left in the lane: no block is serviced
+    // between here and the rejoin, so they are still queued when the slot is
+    // retired. That undrained tail is the drain half of the bug.
+    for (int index = 0; index < 3; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(70 + index)),
+                                         nodes.nowUs + nodes.offsetUs));
+    }
+    nodes.RunUntil(nodes.nowUs + 20'000);
+
+    // Asserted rather than assumed, because kLinkDelayUs is 5000 and notes
+    // that had not crossed yet would leave the lane empty - which would make
+    // every assertion below pass while testing nothing.
+    REQUIRE(nodes.a.crossing().DepthApprox(slot) == 3);
+
+    const std::size_t departuresBefore = side.audio.stats().peersDeparted;
+    const std::uint64_t staleBefore = side.audio.stats().notesFromStaleSlot;
+
+    // The whole point: leave and rejoin with no block serviced in between.
+    // RunUntil drives only the net side, so PeerRuntime processes both the
+    // kDisconnected and the kConnected while AudioRuntime sees neither.
+    nodes.ta.Disconnect(departing);
+    nodes.RunUntil(nodes.nowUs + 50'000);
+    nodes.net.Connect(0, 1);
+    nodes.RunUntil(nodes.nowUs + 300'000);
+
+    // The id really is unchanged across the rejoin - SimTransport ids are
+    // node ids, so the rejoin recycles the same one by construction. Stated
+    // as an assertion because it is the precondition that makes this case
+    // test anything: were the id to change, the plain id diff would catch
+    // the departure and the occupancy counter would never be exercised.
+    REQUIRE(nodes.a.PeerAt(slot) == departing);
+    REQUIRE(side.audio.stats().peersDeparted == departuresBefore);
+
+    // The peer did leave: its queue is flushed, its scheduler slot released,
+    // and note-offs emitted for what it still had sounding. Before the fix
+    // this expanded to 0 == 1.
+    std::vector<AudioRuntime::Note> afterRejoin;
+    side.BlocksUntil(nodes.a, nodes.nowUs * 1000, afterRejoin);
+    REQUIRE(side.audio.stats().peersDeparted == departuresBefore + 1);
+
+    // The silence the held note at the top was staged for, on the slot that
+    // lost its peer. Asserted here because the vector was collected and never
+    // inspected until now.
+    REQUIRE(CountOfKind(afterRejoin, NoteEventKind::kAllNotesOff) == 1);
+
+    // The drain: the departed occupancy's three queued notes are discarded,
+    // not replayed as the newcomer's. Both halves, because the count alone
+    // would pass if they vanished for some unrelated reason and the stat
+    // alone would pass if they were counted stale *and* delivered.
+    REQUIRE(CountOfKind(afterRejoin, NoteEventKind::kNoteOn) == 0);
+    REQUIRE(side.audio.stats().notesFromStaleSlot == staleBefore + 3);
+
+    // And the rejoined peer is still audible. Without this, "discard every
+    // note whose generation differs, forever" satisfies everything above -
+    // which is the mirror-image bug, not a fix.
+    std::vector<AudioRuntime::Note> newOccupancy;
+    REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(80), nodes.nowUs + nodes.offsetUs));
+    nodes.RunUntil(nodes.nowUs + 100'000);
+    side.BlocksUntil(nodes.a, nodes.nowUs * 1000, newOccupancy);
+    REQUIRE(CountOfKind(newOccupancy, NoteEventKind::kNoteOn) == 1);
+}
+
+TEST_CASE("audio_runtime reports no departure for a slot that stays occupied",
+          "[audio_runtime]") {
+    // The inverse oracle for the case above, and the reason it exists: an
+    // occupancy counter diffed every block is one careless edit away from
+    // firing on every block, and "always report a departure" would satisfy
+    // the rejoin case perfectly. Nothing else in this file covers it - the
+    // nearest case asserts that a slot which stays *empty* announces itself
+    // once, which is the other inverse.
+    //
+    // The cost of a false positive is not a stray counter: a departure
+    // flushes the peer's queue, releases its scheduler slot and emits
+    // all-notes-off, so a spurious one cuts off a peer who never left.
+    TwoNodes nodes(12);
+    AudioSide side;
+
+    std::vector<AudioRuntime::Note> notes;
+    nodes.RunUntil(300'000);
+    side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+
+    const std::size_t slot = [&] {
+        for (std::size_t index = 0; index < PeerRuntime::kMaxPeers; ++index) {
+            if (nodes.a.PeerAt(index) != PeerRuntime::kNoPeer) return index;
+        }
+        return PeerRuntime::kMaxPeers;
+    }();
+    REQUIRE(slot < PeerRuntime::kMaxPeers);
+    REQUIRE(side.audio.stats().peersDeparted == 0);
+
+    // Many blocks, with notes flowing throughout, so a per-block diff that
+    // fired spuriously would have ample opportunity to show it.
+    for (int index = 0; index < 8; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index)),
+                                         nodes.nowUs + nodes.offsetUs));
+        nodes.RunUntil(nodes.nowUs + 50'000);
+        side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+    }
+
+    REQUIRE(nodes.a.PeerAt(slot) != PeerRuntime::kNoPeer);
+    REQUIRE(side.audio.stats().peersDeparted == 0);
+    REQUIRE(side.audio.stats().notesFlushedOnPeerLoss == 0);
+    // The notes actually arrived, so the run above was not vacuous: a case
+    // that delivered nothing would report no departures just as happily.
+    REQUIRE(CountOfKind(notes, NoteEventKind::kNoteOn) == 8);
+}
+
+TEST_CASE("audio_runtime flushes and silences a peer on a re-lock driven by a real PeerRuntime",
+          "[audio_runtime]") {
+    // The re-lock case near the top of this file drives EventScheduler
+    // directly, on the stated grounds that a clean sim link will not produce
+    // a re-lock on demand. It will, and peer_runtime_tests.cpp already shows
+    // how: move the far end's clock past kReLockThresholdUs mid-run. This is
+    // that mechanism with an AudioRuntime on the other end of it, which is
+    // what was missing - until this case, `reLocksSeen` and
+    // `notesFlushedOnReLock` were asserted by no test anywhere in the repo,
+    // and the occupancy counter that copied this branch's design was better
+    // covered than the branch it copied.
+    constexpr std::int64_t kClockOffsetUs = 40'000;
+    TwoNodes nodes(13, kClockOffsetUs);
+    AudioSide side;
+    std::vector<AudioRuntime::Note> notes;
+
+    // Interleaved, not RunUntil-then-BlocksUntil: the audio side has to be
+    // servicing blocks *while* the generation changes, or it never observes
+    // the bump at all. Same shape as the recycled-link-id case above.
+    auto runBoth = [&](std::int64_t untilUs) {
+        for (; nodes.nowUs <= untilUs; nodes.nowUs += kStepUs) {
+            nodes.a.Service(nodes.nowUs);
+            nodes.b.Service(nodes.nowUs + nodes.offsetUs);
+            nodes.net.Advance(kStepUs);
+            side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+        }
+    };
+
+    runBoth(2'000'000);
+
+    const std::size_t slot = [&] {
+        for (std::size_t index = 0; index < PeerRuntime::kMaxPeers; ++index) {
+            if (nodes.a.PeerAt(index) != PeerRuntime::kNoPeer) return index;
+        }
+        return PeerRuntime::kMaxPeers;
+    }();
+    REQUIRE(slot < PeerRuntime::kMaxPeers);
+    // Preconditions, both load-bearing: an unlocked clock cannot re-lock, and
+    // a counter that already moved would make the assertion below meaningless.
+    REQUIRE(nodes.a.OffsetIsLocked(slot));
+    REQUIRE(side.audio.stats().reLocksSeen == 0);
+
+    // The discontinuity - the far end waking from sleep, or its host
+    // restarting - well past kReLockThresholdUs.
+    nodes.offsetUs += 1'000'000;
+
+    // Notes throughout, so the flush has something to discard. Until the
+    // re-lock lands these convert against the stale published offset and are
+    // scheduled a second into the future, which is exactly the garbage the
+    // branch exists to throw away rather than play late.
+    for (int index = 0; index < 40; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index % 12)),
+                                         nodes.nowUs + nodes.offsetUs));
+        runBoth(nodes.nowUs + 50'000);
+    }
+
+    // Exact rather than `>= 1`, because the harness is deterministic - one
+    // seeded SimNetwork, one fixed step - and a lower bound that has never
+    // been pinned to a number is a weaker assertion than it looks. If the
+    // flush count moves, the window in which a note is scheduled but not yet
+    // delivered has moved with it: re-derive what the new number means rather
+    // than loosening this to make it pass again.
+    REQUIRE(side.audio.stats().reLocksSeen == 1);
+    REQUIRE(side.audio.stats().notesFlushedOnReLock == 1);
+    // The flush is half the policy; the silence is the other half, and
+    // without it whatever the peer had sounding rings on under a clock that
+    // just moved.
+    REQUIRE(CountOfKind(notes, NoteEventKind::kAllNotesOff) == 1);
+}
+
+TEST_CASE("audio_runtime resets a re-locked peer's playout target rather than decaying it for minutes",
+          "[audio_runtime]") {
+    // The case above steps the far clock *forward*, which is the harmless
+    // direction and why it never caught this. Transit is recorded as
+    // `trueTransit + (offsetPublished - offsetTrue)`, so a forward step makes
+    // it hugely negative - bucket 0 of the histogram, no effect on P99. A
+    // clock falling *behind* inflates it by the whole delta instead, one
+    // sample of which pins the playout target at the 200ms clamp. It comes
+    // down at 1ms per 2s, and only when events arrive, so a peer who re-locks
+    // and then stops playing holds it indefinitely.
+    constexpr std::int64_t kClockOffsetUs = 40'000;
+    TwoNodes nodes(17, kClockOffsetUs);
+    AudioSide side;
+    std::vector<AudioRuntime::Note> notes;
+
+    auto runBoth = [&](std::int64_t untilUs) {
+        for (; nodes.nowUs <= untilUs; nodes.nowUs += kStepUs) {
+            nodes.a.Service(nodes.nowUs);
+            nodes.b.Service(nodes.nowUs + nodes.offsetUs);
+            nodes.net.Advance(kStepUs);
+            side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+        }
+    };
+
+    // Past ClockSync::kFastPhaseDurationUs, so pings are on the 1Hz cadence
+    // rather than 4Hz. That is what makes the window between the
+    // discontinuity and the re-lock wide enough to hold poisoned notes.
+    runBoth(6'000'000);
+
+    const std::size_t slot = [&] {
+        for (std::size_t index = 0; index < PeerRuntime::kMaxPeers; ++index) {
+            if (nodes.a.PeerAt(index) != PeerRuntime::kNoPeer) return index;
+        }
+        return PeerRuntime::kMaxPeers;
+    }();
+    REQUIRE(slot < PeerRuntime::kMaxPeers);
+    const PeerId peer = nodes.a.PeerAt(slot);
+    REQUIRE(nodes.a.OffsetIsLocked(slot));
+    REQUIRE(side.audio.stats().reLocksSeen == 0);
+
+    // A second of ordinary playing establishes what this link's transit
+    // actually looks like, which is what the target has to come back to.
+    for (int index = 0; index < 20; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index % 12)),
+                                         nodes.nowUs + nodes.offsetUs));
+        runBoth(nodes.nowUs + 50'000);
+    }
+
+    const jamn::engine::JitterBuffer* buffer = side.audio.scheduler().JitterBufferIfPresent(peer);
+    REQUIRE(buffer != nullptr);
+    // CurrentTargetUs, never PlayoutTargetUs: the latter runs the shrink state
+    // machine, so a test polling it would drive the thing it is watching.
+    const std::int64_t baseline = buffer->CurrentTargetUs();
+    REQUIRE(baseline > 0);
+    REQUIRE(baseline < 20'000);
+
+    // Step the clock just after `a` folds a clock sample, which buys most of a
+    // ping period before the next one can re-lock it. Waiting for a ping to be
+    // *sent* is the wrong edge and was the first draft's mistake: that ping's
+    // pong returns one link delay later carrying the far end's new clock, so
+    // the re-lock lands ~5ms after the step and there is no poisoned window at
+    // all.
+    bool sawSample = false;
+    for (int step = 0; step < 2000 && !sawSample; ++step) {
+        const std::uint64_t before = nodes.a.stats().clockSamplesFolded;
+        runBoth(nodes.nowUs + kStepUs);
+        sawSample = nodes.a.stats().clockSamplesFolded != before;
+    }
+    REQUIRE(sawSample);
+
+    // Backward, and by less than one ping period on purpose - a larger step
+    // would stall `b` past the re-lock and leave the poisoned window empty.
+    nodes.offsetUs -= 400'000;
+
+    // `b` now sends nothing for 400ms, because SendDueBurst compares
+    // `serviceNowUs_ - lastBurstUs_` against the burst period and a backward
+    // jump makes that negative. Wait the stall out before playing again: a
+    // note submitted into it leaves at the far end of it and arrives
+    // *genuinely* 400ms late, which re-grows the target for a real reason and
+    // would prove nothing about the reset. This bit the first draft of this
+    // case, which is why it is spelled out rather than left as a magic wait.
+    runBoth(nodes.nowUs + 500'000);
+
+    const std::uint64_t rejectedBefore = side.audio.stats().notesRejectedByScheduler;
+
+    // Half a second of poison, then the re-lock lands mid-loop and the rest of
+    // the notes cross a clock that agrees again.
+    std::int64_t atReLock = -1;
+    for (int index = 0; index < 30; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index % 12)),
+                                         nodes.nowUs + nodes.offsetUs));
+        runBoth(nodes.nowUs + 50'000);
+        if (atReLock < 0 && side.audio.stats().reLocksSeen == 1) {
+            atReLock = side.audio.scheduler().JitterBufferIfPresent(peer)->CurrentTargetUs();
+        }
+    }
+
+    REQUIRE(side.audio.stats().reLocksSeen == 1);
+    // Read at the block the re-lock landed on, before anything could have
+    // shrunk: the target is back at the floor immediately, which is the
+    // distinction between this and any decay.
+    INFO("target at the re-lock block " << atReLock << "us");
+    REQUIRE(atReLock >= 0);
+    REQUIRE(atReLock < 20'000);
+    // The poison actually happened. Without this the case could pass by having
+    // no biased note to record at all, which is a silent pass rather than a
+    // loud failure - the notes crossing the window convert against the stale
+    // offset, come out 400ms late, and are dropped by the late-event policy on
+    // the way into the histogram.
+    REQUIRE(side.audio.stats().notesRejectedByScheduler > rejectedBefore);
+
+    // Reset, not release: the peer never left, so it still holds its slot.
+    const jamn::engine::JitterBuffer* after = side.audio.scheduler().JitterBufferIfPresent(peer);
+    REQUIRE(after != nullptr);
+    INFO("baseline " << baseline << "us, after the re-lock " << after->CurrentTargetUs() << "us");
+    // An absolute band rather than `<= baseline`: Histogram64's buckets are
+    // log-spaced about 25% apart and the post-re-lock offset comes from a
+    // single min-RTT sample, so one bucket of wobble is expected. Both
+    // readings sitting in the same band is what "back to its pre-re-lock
+    // baseline" means here, against the 200ms this pins without the reset.
+    //
+    // Taken about a second of sim time after the re-lock, and it must stay
+    // that way: shrinking from the clamp needs ~197 two-second intervals, so
+    // lengthening this span is how a pass stops meaning anything.
+    REQUIRE(after->CurrentTargetUs() < 20'000);
+    REQUIRE(after->P99TransitUs(side.steadyNs / 1000) < 20'000);
+}
+
+TEST_CASE(
+    "audio_runtime discards a peer's transit history when its clock first locks, rather than carrying pre-lock "
+    "poison for minutes",
+    "[audio_runtime]") {
+    // The case above is the same mechanism on its other trigger. Here the
+    // offset has never been right at all: until the first pong folds,
+    // PublishedOffsetUs reads 0 and a note converts through it, so its
+    // recorded transit is wrong by the entire inter-machine clock
+    // difference. On two real boxes that is a difference in uptime -
+    // arbitrary in sign and size - and one sample of it in the inflating
+    // direction pins the playout target at the 200ms clamp for the six and
+    // a half minutes it takes to shrink back.
+    //
+    // Negative, so the error inflates. A *positive* offset - which is what
+    // every other case here uses - deflates pre-lock transit into bucket 0
+    // and is harmless, and that plus the narrowness of the window is why no
+    // existing case has ever seen this.
+    constexpr std::int64_t kClockOffsetUs = -2'000'000;
+    TwoNodes nodes(23, kClockOffsetUs);
+    AudioSide side;
+    std::vector<AudioRuntime::Note> notes;
+
+    // Interleaved, not RunUntil-then-BlocksUntil: this measures observed
+    // transit, and the replayed shape collapses it to ~1ms whatever the link
+    // does. No clock step happens here, so neither of the re-lock case's
+    // traps - the wrong-edge collapse and the SendDueBurst stall - applies,
+    // and neither its clockSamplesFolded spin nor its post-step pause is
+    // copied down.
+    auto runBoth = [&](std::int64_t untilUs) {
+        for (; nodes.nowUs <= untilUs; nodes.nowUs += kStepUs) {
+            nodes.a.Service(nodes.nowUs);
+            nodes.b.Service(nodes.nowUs + nodes.offsetUs);
+            nodes.net.Advance(kStepUs);
+            side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+        }
+    };
+
+    // One note, at t=0, which is the whole construction: the poisoned window
+    // is the single round trip before the first pong lands, about 10ms at
+    // this link's 5ms each way, and one saturating sample is all the bug
+    // needs. A player joining and immediately playing is the ordinary thing
+    // to do, so the test's story is exactly the bug's.
+    REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(64), nodes.nowUs + nodes.offsetUs));
+    runBoth(20'000);
+
+    const std::size_t slot = [&] {
+        for (std::size_t index = 0; index < PeerRuntime::kMaxPeers; ++index) {
+            if (nodes.a.PeerAt(index) != PeerRuntime::kNoPeer) return index;
+        }
+        return PeerRuntime::kMaxPeers;
+    }();
+    REQUIRE(slot < PeerRuntime::kMaxPeers);
+    const PeerId peer = nodes.a.PeerAt(slot);
+
+    // --- Anti-vacuity, and it is the check that matters. A case that skips
+    // it passes with an empty histogram, which is the failure mode that cost
+    // the re-lock fix its first draft - and the narrow window here makes it
+    // likelier, not less. ---
+
+    // Still 8 samples from locking, so nothing has been reset yet and the
+    // reading below is the poison itself.
+    REQUIRE(!nodes.a.OffsetIsLocked(slot));
+    REQUIRE(side.audio.stats().transitResetsOnFirstLock == 0);
+    // Converted against an offset of 0, the note came out 2 seconds late and
+    // the late-event policy dropped it - on its way into the histogram,
+    // which is the half that outlives it.
+    REQUIRE(side.audio.stats().notesRejectedByScheduler > 0);
+    // Also the precondition for the fix doing anything at all:
+    // ResetTransitHistory scans for an in-use scheduler slot, so a peer that
+    // has never had a note resolved holds none and the reset is a silent
+    // no-op. This poisoned note is what allocated it.
+    const jamn::engine::JitterBuffer* buffer = side.audio.scheduler().JitterBufferIfPresent(peer);
+    REQUIRE(buffer != nullptr);
+    // CurrentTargetUs throughout, never PlayoutTargetUs: the latter runs the
+    // shrink state machine rather than reporting it.
+    INFO("target while still poisoned " << buffer->CurrentTargetUs() << "us");
+    REQUIRE(buffer->CurrentTargetUs() >= 100'000);
+
+    // Nothing arrives between here and the lock, so the shrink - 1ms per 2s,
+    // and only when events arrive - cannot be what brings it down.
+    std::int64_t atFirstLock = -1;
+    for (int step = 0; step < 4000 && atFirstLock < 0; ++step) {
+        runBoth(nodes.nowUs + kStepUs);
+        if (side.audio.stats().transitResetsOnFirstLock == 1) {
+            atFirstLock = side.audio.scheduler().JitterBufferIfPresent(peer)->CurrentTargetUs();
+        }
+    }
+
+    REQUIRE(nodes.a.OffsetIsLocked(slot));
+    REQUIRE(side.audio.stats().transitResetsOnFirstLock == 1);
+    // Read in the block the reset landed on, hung off the counter rather
+    // than polled from OffsetIsLocked so it cannot be a block late. Reset()
+    // sets targetUs_ to 0 outright and CurrentTargetUs reads that field raw,
+    // so this is 0 rather than the minTargetUs_ floor - the floor is only
+    // re-applied on the next clamp.
+    INFO("target at the first-lock block " << atFirstLock << "us");
+    REQUIRE(atFirstLock >= 0);
+    REQUIRE(atFirstLock < 20'000);
+    // Nothing here is a re-lock, and it cannot be: ClockSync gates its
+    // threshold check on IsLocked(), so an offset that is large from session
+    // start can never fire the re-lock callback. This case exercises the
+    // first-lock branch and not the shipped one.
+    REQUIRE(side.audio.stats().reLocksSeen == 0);
+    // Reset, not release - the peer never left, so it still holds its slot.
+    REQUIRE(side.audio.scheduler().JitterBufferIfPresent(peer) != nullptr);
+
+    // A second of ordinary playing, now that the offset is trustworthy. The
+    // target has to re-earn itself from what this link actually does, which
+    // is what makes the low readings below a measurement rather than an
+    // artifact of an empty histogram.
+    for (int index = 0; index < 20; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index % 12)),
+                                         nodes.nowUs + nodes.offsetUs));
+        runBoth(nodes.nowUs + 50'000);
+    }
+
+    const jamn::engine::JitterBuffer* after = side.audio.scheduler().JitterBufferIfPresent(peer);
+    REQUIRE(after != nullptr);
+    INFO("target after an honest second " << after->CurrentTargetUs() << "us, P99 "
+                                          << after->P99TransitUs(side.steadyNs / 1000) << "us");
+    REQUIRE(after->CurrentTargetUs() < 20'000);
+    REQUIRE(after->P99TransitUs(side.steadyNs / 1000) < 20'000);
+    REQUIRE(side.audio.stats().transitResetsOnFirstLock == 1);
+}
+
+TEST_CASE(
+    "audio_runtime resets a peer's transit history only on its first clock lock, never again when a re-lock "
+    "re-earns one",
+    "[audio_runtime]") {
+    // The negative half of the case above, and the only thing that pins the
+    // latch's scoping. A re-lock zeroes ClockSync's sample count and
+    // IsLocked() is computed live from it, so the published lock flag reads
+    // false again for 8 samples after every re-lock - about 8 seconds at the
+    // 1Hz cadence. A latch keyed on that flag's edges rather than on the
+    // slot's occupancy fires a second time there and throws away 8 seconds
+    // of history the peer legitimately re-earned. The case above passes
+    // against either shape, because nothing in it ever re-locks.
+    //
+    // Small offset on purpose: the first-lock reset should land on an empty
+    // history so this case is about the counter and nothing else. Starting
+    // at -2'000'000 would mix both mechanisms for no gain.
+    constexpr std::int64_t kClockOffsetUs = 40'000;
+    TwoNodes nodes(29, kClockOffsetUs);
+    AudioSide side;
+    std::vector<AudioRuntime::Note> notes;
+
+    auto runBoth = [&](std::int64_t untilUs) {
+        for (; nodes.nowUs <= untilUs; nodes.nowUs += kStepUs) {
+            nodes.a.Service(nodes.nowUs);
+            nodes.b.Service(nodes.nowUs + nodes.offsetUs);
+            nodes.net.Advance(kStepUs);
+            side.BlocksUntil(nodes.a, nodes.nowUs * 1000, notes);
+        }
+    };
+
+    // Past kFastPhaseDurationUs, so the re-lock below lands on the 1Hz
+    // cadence and a naive refire would be ~8s out rather than ~2s - which is
+    // the gap the tail of this case has to outlast.
+    runBoth(6'000'000);
+
+    const std::size_t slot = [&] {
+        for (std::size_t index = 0; index < PeerRuntime::kMaxPeers; ++index) {
+            if (nodes.a.PeerAt(index) != PeerRuntime::kNoPeer) return index;
+        }
+        return PeerRuntime::kMaxPeers;
+    }();
+    REQUIRE(slot < PeerRuntime::kMaxPeers);
+    const PeerId peer = nodes.a.PeerAt(slot);
+    REQUIRE(nodes.a.OffsetIsLocked(slot));
+    // Already fired, on an empty history: no note has been played, so
+    // ResetTransitHistory found no scheduler slot to clear. The counter
+    // still moves, which is what makes it readable here.
+    REQUIRE(side.audio.stats().transitResetsOnFirstLock == 1);
+    REQUIRE(side.audio.stats().reLocksSeen == 0);
+
+    // A second of ordinary playing, so there is a real target to lose.
+    for (int index = 0; index < 20; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index % 12)),
+                                         nodes.nowUs + nodes.offsetUs));
+        runBoth(nodes.nowUs + 50'000);
+    }
+    REQUIRE(side.audio.scheduler().JitterBufferIfPresent(peer) != nullptr);
+
+    // Both of the re-lock harness traps apply here, unlike the case above:
+    // they are properties of a clock step, and this case takes one. Step
+    // just after a sample folds, so most of a ping period passes before the
+    // next one can re-lock.
+    bool sawSample = false;
+    for (int step = 0; step < 2000 && !sawSample; ++step) {
+        const std::uint64_t before = nodes.a.stats().clockSamplesFolded;
+        runBoth(nodes.nowUs + kStepUs);
+        sawSample = nodes.a.stats().clockSamplesFolded != before;
+    }
+    REQUIRE(sawSample);
+
+    nodes.offsetUs -= 400'000;
+    // The other trap: a backward step stalls SendDueBurst for its own
+    // length, so a note submitted into it arrives genuinely late when it
+    // clears. Wait the stall out rather than measuring it.
+    runBoth(nodes.nowUs + 500'000);
+
+    for (int index = 0; index < 30 && side.audio.stats().reLocksSeen == 0; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index % 12)),
+                                         nodes.nowUs + nodes.offsetUs));
+        runBoth(nodes.nowUs + 50'000);
+    }
+    REQUIRE(side.audio.stats().reLocksSeen == 1);
+    REQUIRE(side.audio.stats().transitResetsOnFirstLock == 1);
+
+    // Twelve seconds of honest playing past the re-lock, which is the whole
+    // point of the case: the published lock flag comes back partway through
+    // it, and that recovery is the edge a naive latch would fire on.
+    for (int index = 0; index < 240; ++index) {
+        REQUIRE(nodes.b.SubmitLocalEvent(NoteOn(static_cast<std::uint8_t>(60 + index % 12)),
+                                         nodes.nowUs + nodes.offsetUs));
+        runBoth(nodes.nowUs + 50'000);
+    }
+    REQUIRE(nodes.a.OffsetIsLocked(slot));
+
+    // The load-bearing assertion. A second reset is not a wrong number in a
+    // stat - it is 8 seconds of measurement discarded, and the counter is
+    // the only thing that sees it: the peer keeps playing afterwards, so a
+    // target flattened by a refire simply re-grows and the readings below
+    // would look the same either way.
+    INFO("resets " << side.audio.stats().transitResetsOnFirstLock << ", re-locks "
+                   << side.audio.stats().reLocksSeen);
+    REQUIRE(side.audio.stats().transitResetsOnFirstLock == 1);
+    REQUIRE(side.audio.stats().reLocksSeen == 1);
+
+    // And the target the peer re-earned after the re-lock is standing on
+    // measurements rather than on an empty histogram.
+    const jamn::engine::JitterBuffer* buffer = side.audio.scheduler().JitterBufferIfPresent(peer);
+    REQUIRE(buffer != nullptr);
+    INFO("re-earned target " << buffer->CurrentTargetUs() << "us");
+    REQUIRE(buffer->CurrentTargetUs() > 0);
+    REQUIRE(buffer->CurrentTargetUs() < 20'000);
 }

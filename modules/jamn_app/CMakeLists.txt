@@ -51,6 +51,30 @@ if(BUILD_TESTING)
     # under test is two processes that share no memory agreeing.
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+    # What jamn_app_smoke above cannot show: that the samples the callback
+    # produces actually arrive at the device. It captures them through
+    # JUCE's real ALSA path into a file and compares that against the same
+    # signal rendered through FileAudioDevice, which used to need a human
+    # at the speakers.
+    #
+    # Linux-gated at configure time, the same mechanism as the preset
+    # `condition` blocks and `if(NOT JAMN_CORE_ONLY)` - there is no runtime
+    # skip anywhere in this suite. The capture device is ALSA's userspace
+    # `file` plugin, so on Windows and macOS this test simply does not
+    # exist. Labelled `app`, not `net`: it links JUCE and opens a device,
+    # and binds no socket.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(
+            NAME "A capture through the real device path matches the rendered reference"
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_device_capture_check.py
+                    $<TARGET_FILE:jamn_app>
+        )
+        set_tests_properties("A capture through the real device path matches the rendered reference"
+            PROPERTIES LABELS "app" TIMEOUT 120
+        )
+    endif()
+
     add_test(
         NAME "Two jamn_app processes exchange notes and join their net threads cleanly"
         COMMAND ${Python3_EXECUTABLE}

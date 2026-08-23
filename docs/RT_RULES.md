@@ -33,8 +33,9 @@ without killing the whole test binary.
 active. The trap - global `operator new`/`operator delete` calling
 `ReportRealtimeViolation()` when `RealtimeScope::IsActive()` is true -
 lives in `modules/jamn_core/tests/realtime_allocation_guard.cpp`, an
-OBJECT library linked only into `jamn_core_tests` and `jamn_dsp_tests`.
-**Not** `jamn_bench_tests`, and not `jamn_app` itself. Overriding
+OBJECT library linked into `jamn_core_tests`, `jamn_dsp_tests` and
+`jamn_engine_tests`. **Not** `jamn_bench_tests`, and not `jamn_app`
+itself. Overriding
 global `operator new`/`delete` is a whole-binary decision that
 production code should opt into deliberately, not inherit for free
 from linking `realtime_scope.h`.
@@ -137,8 +138,21 @@ and a join is the only thing that proves no thread is still inside
 `Service`. A signal without a join would satisfy the declaration order
 and still leave a live thread holding a destroyed reference.
 
-The two chains are independent today - they meet only once the audio
-callback starts draining `NoteCrossing`, which is not wired yet.
+The two chains now meet, and that changed the order. The audio callback
+drains `NoteCrossing` through `AudioRuntime::Service`, so the audio
+thread borrows `runtime_` just as the net thread does - which means
+**both** threads have to be stopped before `runtime_` is destroyed, not
+just the net one. `shutdown()` does exactly that: `net_.reset()` joins
+the net thread and `device_.Close()` cannot return while a callback is
+in flight, and both run before `runtime_.reset()`, with
+`transport_.reset()` last.
+
+`device_.Close()` sat *below* `runtime_.reset()` until 2026-08-15. That
+was correct while the audio callback had no reason to touch `runtime_`,
+and became a use-after-free the moment it did - one a null check
+happened to mask most of the time. Declaration order alone would not
+have caught it, which is why the explicit sequence in `shutdown()` is
+the mechanism here and the member order is only the backstop.
 
 See `docs/MODULE_OWNERSHIP.md` for which modules these rules bind
 (the six JUCE-free ones) and `docs/ARCHITECTURE.md` for the full

@@ -27,6 +27,9 @@ struct Received {
 constexpr std::uint16_t kPortExchange = 47901;
 constexpr std::uint16_t kPortOversized = 47902;
 constexpr std::uint16_t kPortDisconnect = 47903;
+constexpr std::uint16_t kPortDisconnectDrains = 47904;
+constexpr std::uint16_t kPortRecycle = 47905;
+constexpr std::uint16_t kPortFlush = 47906;
 
 // Polls both ends until predicate holds or the deadline passes. Wall-clock
 // bounded rather than iteration-bounded: this is a real network, so "how
@@ -38,6 +41,22 @@ bool PumpUntil(EnetTransport& a, EnetTransport& b, Predicate predicate, int time
     while (std::chrono::steady_clock::now() < deadline) {
         a.Poll(0);
         b.Poll(0);
+        if (predicate()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+// Polls a single transport until predicate holds or the deadline passes -
+// PumpUntil's one-sided counterpart, needed to prove a packet is still
+// sitting in the *sender's* outgoing queue rather than merely unobserved:
+// polling the sender too would flush it via enet_host_service and hide
+// exactly the asymmetry Flush() exists to close.
+template <typename Predicate>
+bool PumpOnlyUntil(EnetTransport& receiver, Predicate predicate, int timeoutMs) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        receiver.Poll(0);
         if (predicate()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -118,6 +137,43 @@ TEST_CASE("Two EnetTransports on 127.0.0.1 exchange a packet on every channel", 
     REQUIRE(sawBulk);
 }
 
+TEST_CASE("Send only queues - a packet does not reach the wire until Flush", "[net][enet_transport]") {
+    // The regression PeerRuntime::Service's transport_.Flush() call exists to
+    // prevent: enet_peer_send appends to ENet's outgoing command list, and
+    // enet_host_service only drains that list from inside Poll. Without an
+    // explicit Flush, a packet sent this Service call does not leave until
+    // the *next* one - a whole poll period late, and silently so, since
+    // nothing here returns an error.
+    ConnectedPair pair;
+    REQUIRE(EstablishPair(pair, kPortFlush));
+
+    std::vector<Received> atHost;
+    pair.host.SetReceiveCallback([&atHost](PeerId from, Channel channel, jamn::core::ByteReader& body) {
+        std::vector<std::uint8_t> bytes(body.Remaining());
+        body.ReadBytes(bytes.data(), bytes.size());
+        atHost.push_back({from, channel, std::move(bytes)});
+    });
+
+    const std::uint8_t payload[] = {0x42};
+    // kRealtime specifically: kControl/kBulk are reliable and can retransmit
+    // from inside the receiver's own Poll on a timer, which would confound
+    // the negative assertion below with a path that has nothing to do with
+    // Flush.
+    REQUIRE(pair.client.Send(pair.clientsIdForHost, Channel::kRealtime, payload, sizeof(payload)));
+
+    // Nothing runs on the client between Send and here, so the packet is
+    // still sitting in ENet's outgoing queue - polling only the host proves
+    // it never arrived unflushed. 150ms is generous for loopback UDP and far
+    // below PumpUntil's 5s default; a negative assertion should not pay for
+    // that.
+    REQUIRE_FALSE(PumpOnlyUntil(pair.host, [&atHost] { return !atHost.empty(); }, 150));
+
+    pair.client.Flush();
+    REQUIRE(PumpOnlyUntil(pair.host, [&atHost] { return !atHost.empty(); }, 5000));
+    REQUIRE(atHost.size() == 1);
+    REQUIRE(atHost[0].body == std::vector<std::uint8_t>{payload[0]});
+}
+
 TEST_CASE("An oversized kRealtime Send is refused rather than handed to ENet", "[net][enet_transport]") {
     ConnectedPair pair;
     REQUIRE(EstablishPair(pair, kPortOversized));
@@ -152,6 +208,46 @@ TEST_CASE("Send and MaxRealtimePayloadFor refuse an unknown peer instead of cras
     transport.Poll(0);        // Likewise with no host.
 }
 
+TEST_CASE("A packet sent immediately before Disconnect still arrives", "[net][enet_transport]") {
+    // The regression that matters most in this file, and the only place it
+    // is visible. SessionHost::Refuse queues a Leave naming why a peer was
+    // refused and then disconnects it on the very next line; ENet's plain
+    // enet_peer_disconnect begins with enet_peer_reset_queues, which frees
+    // that Leave before it is ever sent. The symptom was a version-mismatch
+    // refusal arriving as "the host did not say why" - correct code at both
+    // ends, one destroyed packet in between.
+    //
+    // Invisible to every `fast` test by construction: SimTransport has no
+    // queue-reset semantics and delivers the packet, so the suite was green
+    // the whole time. That is why this case has to bind a real socket.
+    ConnectedPair pair;
+    REQUIRE(EstablishPair(pair, kPortDisconnectDrains));
+
+    std::vector<Received> atClient;
+    pair.client.SetReceiveCallback([&atClient](PeerId from, Channel channel, jamn::core::ByteReader& body) {
+        std::vector<std::uint8_t> bytes(body.Remaining());
+        body.ReadBytes(bytes.data(), bytes.size());
+        atClient.push_back({from, channel, std::move(bytes)});
+    });
+
+    bool clientSawDisconnect = false;
+    pair.client.SetPeerEventCallback([&](PeerId peer, PeerEvent event) {
+        if (event == PeerEvent::kDisconnected && peer == pair.clientsIdForHost) clientSawDisconnect = true;
+    });
+
+    // Send then hang up, with nothing in between - Refuse's exact shape.
+    const std::uint8_t farewell[] = {0x1E, 0xAF};
+    REQUIRE(pair.host.Send(pair.hostsIdForClient, Channel::kControl, farewell, sizeof(farewell)));
+    pair.host.Disconnect(pair.hostsIdForClient);
+
+    // Both, and in this order: the packet must arrive, and the link must
+    // still go down afterwards rather than being held open by the drain.
+    REQUIRE(PumpUntil(pair.host, pair.client, [&atClient] { return !atClient.empty(); }));
+    REQUIRE(atClient.front().channel == Channel::kControl);
+    REQUIRE(atClient.front().body == std::vector<std::uint8_t>{farewell[0], farewell[1]});
+    REQUIRE(PumpUntil(pair.host, pair.client, [&] { return clientSawDisconnect; }));
+}
+
 TEST_CASE("Disconnect is reported to both ends as a kDisconnected peer event", "[net][enet_transport]") {
     ConnectedPair pair;
     REQUIRE(EstablishPair(pair, kPortDisconnect));
@@ -170,4 +266,47 @@ TEST_CASE("Disconnect is reported to both ends as a kDisconnected peer event", "
 
     const std::uint8_t payload[] = {1};
     REQUIRE_FALSE(pair.client.Send(pair.clientsIdForHost, Channel::kControl, payload, sizeof(payload)));
+}
+
+TEST_CASE("ENet hands a departed peer's link id to the next joiner", "[net][enet_transport]") {
+    // A link id is not unique for a host's lifetime, and every receiver-side
+    // per-link table has to be written knowing it. IdOf derives the id as the
+    // peer's slot index in host->peers, and ENet re-claims a disconnected
+    // slot, so the second joiner is handed the first one's id. Asserted over
+    // a real handshake rather than read off IdOf, because it is the premise
+    // the dedupe ring's release-on-disconnect rests on.
+    EnetTransport host;
+    REQUIRE(host.Listen(kPortRecycle, /*maxPeers=*/4));
+
+    std::vector<std::pair<PeerId, PeerEvent>> atHost;
+    host.SetPeerEventCallback([&atHost](PeerId peer, PeerEvent event) { atHost.push_back({peer, event}); });
+
+    EnetTransport first;
+    PeerId firstsIdForHost = 0;
+    bool firstConnected = false;
+    first.SetPeerEventCallback([&](PeerId peer, PeerEvent event) {
+        if (event == PeerEvent::kConnected) {
+            firstsIdForHost = peer;
+            firstConnected = true;
+        }
+    });
+    REQUIRE(first.Connect("127.0.0.1", kPortRecycle));
+    REQUIRE(PumpUntil(host, first, [&] { return firstConnected && !atHost.empty(); }));
+    const PeerId firstLinkId = atHost.front().first;
+
+    first.Disconnect(firstsIdForHost);
+    REQUIRE(PumpUntil(host, first, [&] {
+        return atHost.size() >= 2 && atHost.back().second == PeerEvent::kDisconnected;
+    }));
+    REQUIRE(atHost.back().first == firstLinkId);
+
+    // A genuinely different transport, so nothing but ENet's own slot reuse
+    // can make the two ids match.
+    EnetTransport second;
+    REQUIRE(second.Connect("127.0.0.1", kPortRecycle));
+    REQUIRE(PumpUntil(host, second, [&] {
+        return atHost.size() >= 3 && atHost.back().second == PeerEvent::kConnected;
+    }));
+
+    REQUIRE(atHost.back().first == firstLinkId);
 }

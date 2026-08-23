@@ -18,8 +18,10 @@
 #include <vector>
 
 #ifdef JAMN_BENCH_HAS_ENET
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <thread>
 
@@ -143,6 +145,12 @@ struct LoopbackClockPeer {
     std::unique_ptr<jamn::engine::PeerRuntime> runtime;
     std::atomic<bool> stop{false};
     std::vector<std::int64_t> offsetSamplesUs;  // Owned by this peer's own thread.
+    // Which occupancy of each slot the samples above belong to. A rejoin gets
+    // a fresh ClockSync, so samples either side of one are two estimators and
+    // pooling them into a single p99 would report neither.
+    std::array<std::uint32_t, jamn::engine::PeerRuntime::kMaxPeers> firstOccupancyGen{};
+    std::array<bool, jamn::engine::PeerRuntime::kMaxPeers> haveOccupancyGen{};
+    std::uint64_t samplesFromLaterOccupancy = 0;  // Same ownership as the vector.
     std::atomic<bool> everLocked{false};
     std::thread thread;
 };
@@ -150,19 +158,26 @@ struct LoopbackClockPeer {
 // How tightly each peer polls, settable with --poll-interval-us because
 // sweeping it is what identified the mechanism below.
 //
-// A ping waits in the responder's socket until its next poll, and so does
-// the pong on the way back; those waits enter the estimate as (d1 - d2) / 2.
-// **The waits do not resample.** Both peers poll on a fixed period, so the
-// phase between their loops is near-constant and drifts only as slowly as
-// the two periods differ - which makes d1 and d2 near-constant too, and the
-// resulting error a systematic bias rather than noise. Min-RTT selection
-// cannot touch it: every sample carries the same bias *and* the same RTT,
-// so there is no less-contaminated sample to select.
+// **The dominant error was an unflushed send, not the poll loops' phase -
+// see docs/CLOCK.md for the full writeup.** `EnetTransport::Send` only
+// queues; bytes reach the wire inside `enet_host_service`, which runs
+// inside `Poll`. `PeerRuntime::Service` ran `Poll` before sending a ping, so
+// a ping's `t1` was stamped a whole poll period before the bytes actually
+// left, while the pong (built and sent from inside the ping's own `Poll`
+// dispatch) carried no such delay - a one-sided bias of `~P/2`, not the
+// residual phase-relationship noise this comment used to describe.
+// `PeerRuntime::Service` now calls `transport_.Flush()` after sending, which
+// removes it. What phase-relationship noise remains is real but much
+// smaller (see the table below).
 //
-// Measured here, true offset exactly zero: p99 tracks this interval at
-// roughly 1:1 (50us -> 59us, 250us -> 205us, 1000us -> 934us, 4000us ->
-// 2772us) rather than being filtered down to the ~0.15x that independent,
-// resampled waits would give.
+// Measured here, true offset exactly zero, p99 before/after the flush fix:
+//
+// | poll interval | before | after |
+// |---|---|---|
+// | 50us   | 59us   | 26us  |
+// | 250us  | 205us  | 131us |
+// | 1000us | 934us  | 466us |
+// | 4000us | 2772us | 1812us|
 std::int64_t g_pollIntervalUs = 250;
 
 void RunLoopbackClockPeer(LoopbackClockPeer& peer, std::int64_t sampleIntervalUs) {
@@ -183,6 +198,18 @@ void RunLoopbackClockPeer(LoopbackClockPeer& peer, std::int64_t sampleIntervalUs
                 // the p99 down with samples that measured nothing.
                 if (!peer.runtime->OffsetIsLocked(slot)) continue;
                 peer.everLocked.store(true, std::memory_order_relaxed);
+                // One occupancy per slot, counted rather than merged. The id
+                // cannot say which one this is - a rejoin can be handed the
+                // same one back - so the occupancy generation is what does.
+                const std::uint32_t occupancy = peer.runtime->OccupancyGeneration(slot);
+                if (!peer.haveOccupancyGen[slot]) {
+                    peer.firstOccupancyGen[slot] = occupancy;
+                    peer.haveOccupancyGen[slot] = true;
+                }
+                if (occupancy != peer.firstOccupancyGen[slot]) {
+                    ++peer.samplesFromLaterOccupancy;
+                    continue;
+                }
                 peer.offsetSamplesUs.push_back(peer.runtime->PublishedOffsetUs(slot));
             }
         }
@@ -258,6 +285,14 @@ BenchResult RunLoopbackClockBench(int durationSeconds) {
                     std::to_string(errorsUs.size()) + " samples, max " +
                     std::to_string(errorsUs.back()) +
                     "us. Does not exercise a drifting remote oscillator: one box, one crystal.";
+    // Stated rather than merged. Silence here would report one p99 averaged
+    // over two occupants' estimators and look exactly like a clean run.
+    const std::uint64_t laterOccupancy = host.samplesFromLaterOccupancy + client.samplesFromLaterOccupancy;
+    if (laterOccupancy != 0) {
+        result.notes += " A slot was re-occupied mid-run: " + std::to_string(laterOccupancy) +
+                        " sample(s) from the later occupancy were discarded, and the figure above "
+                        "is the first occupancy's alone.";
+    }
     return result;
 }
 

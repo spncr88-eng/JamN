@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "jamn_bench/bench_result.h"
+#include "jamn_core/byte_reader.h"
 #include "jamn_core/file_audio_device.h"
 #include "jamn_core/session_limits.h"
 #include "jamn_dsp/jam_audio.h"
@@ -30,7 +31,13 @@
 #include "jamn_engine/peer_runtime.h"
 #include "jamn_net/enet_transport.h"
 #include "jamn_platform/juce_audio_device.h"
+#include "jamn_proto/packet_header.h"
+#include "jamn_platform/key_capture.h"
+#include "jamn_platform/key_note_input.h"
+#include "jamn_session/session_client.h"
+#include "jamn_session/session_host.h"
 #include "jamn_ui/jam_window_content.h"
+#include "jamn_ui/session_panel.h"
 
 namespace {
 
@@ -102,6 +109,14 @@ struct DeviceOptions {
     // terminal output while jamn_bench, which owns the JSON schema, cannot
     // open a device at all.
     std::string benchJsonPath;
+    // Trigger the blip on the *device* path rather than only on the
+    // FileAudioDevice render that follows it. Off by default, so
+    // jamn_app_smoke and the soaks stay byte-identical and silent.
+    bool blip = false;
+    // Stop the hold once this many frames have been delivered. 0 means
+    // don't - the hold is bounded by --device-ms alone, which is what
+    // every caller wanted until a device that does not pace turned up.
+    std::int64_t frames = 0;
 };
 
 DeviceOptions ParseDeviceOptions(int argc, char* argv[]) {
@@ -111,6 +126,10 @@ DeviceOptions ParseDeviceOptions(int argc, char* argv[]) {
     if (const char* rate = FindOption(argc, argv, "--sample-rate")) out.sampleRate = std::atof(rate);
     if (const char* name = FindOption(argc, argv, "--device")) out.name = name;
     if (const char* path = FindOption(argc, argv, "--bench-json")) out.benchJsonPath = path;
+    if (const char* frames = FindOption(argc, argv, "--device-frames")) out.frames = std::atoll(frames);
+    for (int index = 1; index < argc; ++index) {
+        if (std::strcmp(argv[index], "--device-blip") == 0) out.blip = true;
+    }
     return out;
 }
 
@@ -205,8 +224,21 @@ void HandleInterrupt(int) { g_interrupted.store(true, std::memory_order_relaxed)
 // Holds the device open for holdMs, reporting progress, and returns early
 // on Ctrl-C so an interrupted soak still produces its numbers instead of
 // nothing.
-void HoldDeviceOpen(std::int64_t holdMs) {
-    constexpr std::int64_t kSliceMs = 250;
+//
+// frameTarget of 0 keeps that behaviour exactly. Above 0 it adds a second
+// exit condition - return once the device has delivered that many frames -
+// and holdMs becomes the backstop for a device that never starts rather
+// than the run length. That distinction only matters for a device that
+// does not pace: ALSA's `null` plugin returns the whole buffer from
+// avail_update, so the callback free-runs and a wall-clock hold bounds
+// only how much it writes.
+void HoldDeviceOpen(std::int64_t holdMs, const jamn::platform::JuceAudioDevice* device = nullptr,
+                    std::int64_t frameTarget = 0) {
+    const bool boundedByFrames = device != nullptr && frameTarget > 0;
+    // A free-running device reaches the target in single-digit
+    // milliseconds, so the 250ms slice would overshoot it by orders of
+    // magnitude.
+    const std::int64_t kSliceMs = boundedByFrames ? 1 : 250;
     // Often enough to show a long run is alive, rare enough not to bury
     // the reading that follows it.
     constexpr std::int64_t kProgressEveryMs = 15'000;
@@ -223,6 +255,7 @@ void HoldDeviceOpen(std::int64_t holdMs) {
     std::int64_t elapsedMs = 0;
     std::int64_t nextProgressMs = kProgressEveryMs;
     while (elapsedMs < holdMs && !g_interrupted.load(std::memory_order_relaxed)) {
+        if (boundedByFrames && device->framesDelivered() >= frameTarget) break;
         const std::int64_t slice = std::min<std::int64_t>(kSliceMs, holdMs - elapsedMs);
         std::this_thread::sleep_for(std::chrono::milliseconds(slice));
         elapsedMs += slice;
@@ -240,6 +273,18 @@ void HoldDeviceOpen(std::int64_t holdMs) {
         std::fflush(stdout);
     }
 
+    // Said out loud rather than left to the caller to infer from a short
+    // capture: hitting the backstop means the device never delivered what
+    // was asked for, which is a finding about the device.
+    if (boundedByFrames) {
+        const std::int64_t delivered = device->framesDelivered();
+        std::printf("jamn_app --headless: delivered %lld of %lld requested frames in %lldms%s\n",
+                    static_cast<long long>(delivered), static_cast<long long>(frameTarget),
+                    static_cast<long long>(elapsedMs),
+                    delivered >= frameTarget ? "" : " - hit the --device-ms backstop");
+        std::fflush(stdout);
+    }
+
     std::signal(SIGINT, SIG_DFL);
     std::signal(SIGTERM, SIG_DFL);
 }
@@ -253,13 +298,15 @@ void HoldDeviceOpen(std::int64_t holdMs) {
 void PrintAudioSessionStats(const jamn::engine::AudioRuntime& session) {
     const jamn::engine::AudioRuntime::Stats& stats = session.stats();
     std::printf("jamn_app: audio session: scheduled=%llu delivered=%llu stale=%llu before_lock=%llu "
-                "rejected=%llu relocks=%llu departed=%llu flushed=%llu capped_blocks=%llu\n",
+                "rejected=%llu relocks=%llu first_lock_resets=%llu departed=%llu flushed=%llu "
+                "capped_blocks=%llu\n",
                 static_cast<unsigned long long>(stats.notesScheduled),
                 static_cast<unsigned long long>(stats.notesDelivered),
                 static_cast<unsigned long long>(stats.notesFromStaleSlot),
                 static_cast<unsigned long long>(stats.notesBeforeClockLock),
                 static_cast<unsigned long long>(stats.notesRejectedByScheduler),
                 static_cast<unsigned long long>(stats.reLocksSeen),
+                static_cast<unsigned long long>(stats.transitResetsOnFirstLock),
                 static_cast<unsigned long long>(stats.peersDeparted),
                 static_cast<unsigned long long>(stats.notesFlushedOnReLock + stats.notesFlushedOnPeerLoss),
                 static_cast<unsigned long long>(stats.blocksAtNoteCapacity));
@@ -356,6 +403,272 @@ void PrintBlockTiming(const jamn::platform::JuceAudioDevice& device) {
     // Printed from shutdown() on the way out, so flushed explicitly rather
     // than left to however the process ends.
     std::fflush(stdout);
+}
+
+// What the session strip shows, written by the net thread and read by the
+// message thread's repaint tick.
+//
+// Per-slot atomics with latest-value semantics, copied from PeerRuntime's
+// published slot arrays (peer_runtime.h's "Audio thread reads only" block,
+// publisher at peer_runtime.cpp:64-85) rather than re-derived - restating a
+// memory-order rule slightly wrong is the failure this pattern exists to
+// prevent. A reader can therefore see rows from two different net-thread
+// updates, which is exactly PeerRuntime's own contract and is correct for a
+// roster: every row it returns was real, and the next tick is 100ms away.
+//
+// Not NetThread::TakeCadence's shape: that one *refuses* a read while the
+// thread is live, which is right for "nothing needs this until the end" and
+// wrong for anything polled for display.
+class SessionSnapshotBus {
+public:
+    static_assert(jamn::ui::SessionSnapshot::kMaxRows == jamn::core::kMaxPeers,
+                  "the panel's row array must hold every peer both session halves can");
+
+    // Net thread. `row` is a display position, not a slot: both sides'
+    // arrays are fixed-capacity tables with holes, and a hole is not
+    // something to render.
+    void PublishRow(std::size_t row, std::uint16_t peerId, std::uint8_t negotiatedMinor,
+                    bool isHost) {
+        if (row >= jamn::core::kMaxPeers) return;
+        rowPeerId_[row].store(peerId, std::memory_order_relaxed);
+        rowMinor_[row].store(negotiatedMinor, std::memory_order_relaxed);
+        rowIsHost_[row].store(isHost, std::memory_order_relaxed);
+        // Published last, with release: presence is what says the others
+        // are this peer's, so the reader must not see it before them.
+        rowPresent_[row].store(true, std::memory_order_release);
+    }
+
+    void ClearRowsFrom(std::size_t firstEmptyRow) {
+        for (std::size_t row = firstEmptyRow; row < jamn::core::kMaxPeers; ++row) {
+            // Retired before the values it describes, the mirror of
+            // PublishRow and of PeerRuntime::RemovePeer.
+            rowPresent_[row].store(false, std::memory_order_release);
+            rowPeerId_[row].store(0, std::memory_order_relaxed);
+            rowMinor_[row].store(0, std::memory_order_relaxed);
+            rowIsHost_[row].store(false, std::memory_order_relaxed);
+        }
+    }
+
+    void PublishOwnPeerId(std::uint16_t peerId) {
+        ownPeerId_.store(peerId, std::memory_order_release);
+    }
+
+    void PublishOutcome(jamn::ui::JoinOutcome outcome, std::uint8_t hostProtoMajor) {
+        hostProtoMajor_.store(hostProtoMajor, std::memory_order_relaxed);
+        outcome_.store(static_cast<std::uint8_t>(outcome), std::memory_order_release);
+    }
+
+    // Published last of everything a transition changes, for the same
+    // reason a row's presence is: it is the field the message thread acts
+    // on, so it must not arrive before what it describes.
+    void PublishState(jamn::ui::SessionSnapshot::State state) {
+        state_.store(static_cast<std::uint8_t>(state), std::memory_order_release);
+    }
+
+    jamn::ui::SessionSnapshot::State state() const {
+        return static_cast<jamn::ui::SessionSnapshot::State>(state_.load(std::memory_order_acquire));
+    }
+
+    // Message thread.
+    jamn::ui::SessionSnapshot Read() const {
+        jamn::ui::SessionSnapshot out;
+        out.state = state();
+        out.ownPeerId = ownPeerId_.load(std::memory_order_acquire);
+        out.outcome = static_cast<jamn::ui::JoinOutcome>(outcome_.load(std::memory_order_acquire));
+        out.hostProtoMajor = hostProtoMajor_.load(std::memory_order_acquire);
+        // Ours is a build-time constant, so it is filled here rather than
+        // published - a field that can never change is a field that can
+        // never be stale.
+        out.ourProtoMajor = jamn::proto::kCurrentProtoMajor;
+        for (std::size_t row = 0; row < jamn::core::kMaxPeers; ++row) {
+            out.rows[row].present = rowPresent_[row].load(std::memory_order_acquire);
+            out.rows[row].peerId = rowPeerId_[row].load(std::memory_order_acquire);
+            out.rows[row].negotiatedMinor = rowMinor_[row].load(std::memory_order_acquire);
+            out.rows[row].isHost = rowIsHost_[row].load(std::memory_order_acquire);
+        }
+        return out;
+    }
+
+private:
+    std::array<std::atomic<std::uint16_t>, jamn::core::kMaxPeers> rowPeerId_{};
+    std::array<std::atomic<std::uint8_t>, jamn::core::kMaxPeers> rowMinor_{};
+    std::array<std::atomic<bool>, jamn::core::kMaxPeers> rowIsHost_{};
+    std::array<std::atomic<bool>, jamn::core::kMaxPeers> rowPresent_{};
+    std::atomic<std::uint16_t> ownPeerId_{0};
+    std::atomic<std::uint8_t> state_{static_cast<std::uint8_t>(jamn::ui::SessionSnapshot::State::kSolo)};
+    std::atomic<std::uint8_t> outcome_{static_cast<std::uint8_t>(jamn::ui::JoinOutcome::kNone)};
+    std::atomic<std::uint8_t> hostProtoMajor_{0};
+};
+
+// Whichever half of the join handshake this process plays: a host listens
+// and assigns peer ids, a client connects and is assigned one. Exactly one
+// of the two exists while a net session is running, and neither exists
+// without one.
+//
+// Here rather than in each caller because both the headless path and the GUI
+// one need exactly this, and a handshake wired up twice is a handshake that
+// can be wired up two different ways.
+//
+// **Every method is called on the net thread** - PeerRuntime forwards both
+// callbacks from inside Service (peer_runtime.h) - and nothing else may
+// touch it.
+class SessionSide {
+public:
+    // `bus` is nullable: RunHeadless builds a SessionSide with nothing to
+    // display to, which is cheaper than handing it a bus nobody reads and
+    // is consistent with this class already tolerating neither role.
+    SessionSide(jamn::net::ITransport& transport, const NetOptions& options, SessionSnapshotBus* bus)
+        : bus_(bus) {
+        if (options.role == NetOptions::Role::kListen) {
+            host_ = std::make_unique<jamn::session::SessionHost>(transport);
+        } else if (options.role == NetOptions::Role::kConnect) {
+            client_ = std::make_unique<jamn::session::SessionClient>(transport);
+        }
+        // The initial state, published here rather than left at the bus's
+        // zero value: kSolo is that default, so without this a host would
+        // read "not in a session" until somebody connected, and a deferred
+        // join would show nothing until its first net event. This
+        // constructor runs on the **message thread**, inside
+        // StartNetSession and before net_->Start(), so it cannot race the
+        // publishes below.
+        Publish();
+    }
+
+    void OnPeerEvent(jamn::net::PeerId link, jamn::net::PeerEvent event) {
+        if (host_) host_->HandlePeerEvent(link, event);
+        if (client_) client_->HandlePeerEvent(link, event);
+        Publish();
+    }
+
+    void OnControlPacket(jamn::engine::PeerRuntime& runtime, jamn::net::PeerId from,
+                         jamn::core::ByteReader& packet) {
+        if (host_) {
+            host_->HandleControlPacket(from, packet);
+            Publish();
+            return;
+        }
+        if (!client_) return;
+        client_->HandleControlPacket(from, packet);
+
+        // Assigned from here, on the net thread, and that is not incidental:
+        // localPeerId_ is a plain non-atomic field whose only reader is the
+        // net thread's own FramePacket (peer_runtime.cpp). Setting it from
+        // the message thread would be a data race neither sanitizer preset
+        // could see, both being core-only scope while this file links JUCE.
+        //
+        // Until this runs, every control packet this peer sends carries
+        // peer_id 0 and the host drops it.
+        if (client_->status().joined) runtime.SetLocalPeerId(client_->status().peerId);
+
+        Publish();
+    }
+
+    const jamn::session::SessionClient* client() const { return client_.get(); }
+
+    // Which half this is, asked of the object that already decided rather
+    // than re-derived from NetOptions at each call site - the same
+    // "wired up once" reason this class exists at all.
+    bool IsHost() const { return host_ != nullptr; }
+
+private:
+    // Net thread, from the two methods above and once from the constructor
+    // on the message thread - the only places membership can change.
+    //
+    // **SessionClient::SetStatusCallback stays unwired, deliberately.** A
+    // refusal reaches Fail() from inside HandlePeerEvent and a
+    // version-mismatch Leave arrives as a control packet, so both methods
+    // above already observe every transition. Publishing from the callback
+    // as well would be a second writer for the same state with no defined
+    // order against this one.
+    void Publish() {
+        if (bus_ == nullptr) return;
+
+        if (host_ != nullptr) {
+            PublishHost();
+            return;
+        }
+        if (client_ != nullptr) {
+            PublishClient();
+            return;
+        }
+        bus_->PublishState(jamn::ui::SessionSnapshot::State::kSolo);
+    }
+
+    void PublishHost() {
+        // No host row to filter out, and none added either: Roster::OnLinkUp
+        // only ever creates an entry for a transport link, a host has no
+        // link to itself, and its own window does not need to be told who
+        // it is. Only kJoined counts as present - a kHandshaking slot is
+        // not a peer yet, and a kLeaving one has already said goodbye.
+        std::size_t row = 0;
+        for (const jamn::session::RosterEntry& entry : host_->roster().entries()) {
+            if (entry.state != jamn::session::PeerState::kJoined) continue;
+            // Never a host row: every entry here is a client that connected
+            // to us, and we are the host.
+            bus_->PublishRow(row, entry.peerId, entry.negotiatedMinor, /*isHost=*/false);
+            ++row;
+        }
+        bus_->ClearRowsFrom(row);
+        // Not a row, but no longer a client-only field: a host does have an
+        // id now, and leaving this at the bus default of 0 would have the
+        // snapshot report "unassigned" for the one peer whose id is fixed.
+        bus_->PublishOwnPeerId(jamn::core::kHostPeerId);
+        bus_->PublishState(jamn::ui::SessionSnapshot::State::kHosting);
+    }
+
+    void PublishClient() {
+        const jamn::session::JoinStatus& status = client_->status();
+
+        std::size_t row = 0;
+        for (const jamn::session::RemotePeer& peer : client_->peers()) {
+            if (!peer.present) continue;
+            bus_->PublishRow(row, peer.peerId, peer.negotiatedMinor, peer.isHost);
+            ++row;
+        }
+        bus_->ClearRowsFrom(row);
+        bus_->PublishOwnPeerId(status.peerId);
+
+        if (status.joined) {
+            bus_->PublishState(jamn::ui::SessionSnapshot::State::kJoined);
+            return;
+        }
+        // The host quit after a successful join. Checked before the refusal
+        // branch below, because it is not one: an ordinary ending has
+        // nothing to warn anybody about, and no outcome to publish either.
+        // This used to be re-derived from a joined-once latch here; the
+        // session layer reports it directly now.
+        if (status.failure == jamn::session::JoinFailure::kSessionEnded) {
+            bus_->PublishState(jamn::ui::SessionSnapshot::State::kSessionEnded);
+            return;
+        }
+        if (status.failure != jamn::session::JoinFailure::kNone) {
+            bus_->PublishOutcome(status.failure == jamn::session::JoinFailure::kVersionMismatch
+                                     ? jamn::ui::JoinOutcome::kVersionMismatch
+                                     : jamn::ui::JoinOutcome::kReasonUnknown,
+                                 status.hostProtoMajor);
+            bus_->PublishState(jamn::ui::SessionSnapshot::State::kRefused);
+            return;
+        }
+        bus_->PublishState(jamn::ui::SessionSnapshot::State::kConnecting);
+    }
+
+    SessionSnapshotBus* bus_ = nullptr;
+    std::unique_ptr<jamn::session::SessionHost> host_;
+    std::unique_ptr<jamn::session::SessionClient> client_;
+};
+
+const char* JoinFailureText(jamn::session::JoinFailure failure) {
+    switch (failure) {
+        case jamn::session::JoinFailure::kNone:
+            return "none";
+        case jamn::session::JoinFailure::kVersionMismatch:
+            return "version-mismatch";
+        case jamn::session::JoinFailure::kReasonUnknown:
+            return "refused-reason-unknown";
+        case jamn::session::JoinFailure::kSessionEnded:
+            return "session-ended";
+    }
+    return "unrecognised";
 }
 
 // Returns empty if --bench-json's path can be written, or a reason it
@@ -507,6 +820,18 @@ int RunHeadlessNetSession(jamn::net::EnetTransport& transport, const NetOptions&
     // still called explicitly below - relying on declaration order alone
     // would make the ordering invisible at the point it matters.
     jamn::engine::PeerRuntime runtime(transport, startUs);
+    // Between the two deliberately: it is reached only from the net thread's
+    // callbacks, so it must outlive the thread, and it borrows the transport,
+    // so it must not outlive that.
+    // No bus: there is no window on this path, so nothing would ever read
+    // one.
+    SessionSide session(transport, options, /*bus=*/nullptr);
+    // A host is never assigned an id - it assigns them - so nothing else
+    // would ever set this, and its packets would go out stamped 0 while it
+    // announces itself as kHostPeerId. Here rather than later because
+    // localPeerId_ is a plain field the net thread reads, and the thread
+    // declared below has not started yet.
+    if (session.IsHost()) runtime.SetLocalPeerId(jamn::core::kHostPeerId);
     jamn::engine::NetThread net(runtime);
 
     // Atomic because this is the one piece of state the two threads share:
@@ -515,9 +840,16 @@ int RunHeadlessNetSession(jamn::net::EnetTransport& transport, const NetOptions&
     // that neither sanitizer preset could catch, since both are core-only
     // scope and this file links JUCE.
     std::atomic<bool> everConnected{false};
-    runtime.SetPeerEventCallback([&everConnected](jamn::net::PeerId, jamn::net::PeerEvent event) {
+    runtime.SetPeerEventCallback([&](jamn::net::PeerId link, jamn::net::PeerEvent event) {
+        // The handshake first: a client has to send its Join before anything
+        // else it does on this link means anything.
+        session.OnPeerEvent(link, event);
         if (event == jamn::net::PeerEvent::kConnected) everConnected.store(true, std::memory_order_relaxed);
     });
+    runtime.SetControlPacketCallback(
+        [&](jamn::net::PeerId from, jamn::core::ByteReader& packet) {
+            session.OnControlPacket(runtime, from, packet);
+        });
 
     net.Start();
 
@@ -632,6 +964,13 @@ int RunHeadlessNetSession(jamn::net::EnetTransport& transport, const NetOptions&
                 static_cast<unsigned long long>(noteOns), static_cast<unsigned long long>(noteOffs), held.size(),
                 static_cast<unsigned long long>(stats.notesDeduped),
                 static_cast<unsigned long long>(stats.clockSamplesFolded));
+    // Read after net.Stop(), which joined the only thread that touches it.
+    if (const jamn::session::SessionClient* client = session.client()) {
+        std::printf("jamn_app: net session join: joined=%d peer_id=%u other_peers=%zu failure=%s\n",
+                    client->status().joined ? 1 : 0,
+                    static_cast<unsigned>(client->status().peerId), client->PeerCount(),
+                    JoinFailureText(client->status().failure));
+    }
     PrintCadence(net);
     std::fflush(stdout);
 
@@ -639,6 +978,45 @@ int RunHeadlessNetSession(jamn::net::EnetTransport& transport, const NetOptions&
     if (!everConnected.load(std::memory_order_relaxed)) {
         std::fprintf(stderr, "jamn_app: net session never saw a connected peer\n");
         return 3;
+    }
+    // Notes ride channel 1 and flow whether or not the join ever completed,
+    // so without this check a broken handshake looks exactly like a working
+    // run - which is precisely how the missing peer_id assignment survived
+    // this long unnoticed.
+    if (const jamn::session::SessionClient* client = session.client()) {
+        if (!client->status().joined || client->status().peerId == 0) {
+            // Named, not just flagged: a refused client otherwise falls
+            // through to the "exchanged no notes" check below, which
+            // reports a symptom and hides the cause.
+            if (client->status().failure == jamn::session::JoinFailure::kVersionMismatch) {
+                std::fprintf(stderr,
+                             "jamn_app: refused - the host speaks protocol v%u, this build speaks v%u\n",
+                             static_cast<unsigned>(client->status().hostProtoMajor),
+                             static_cast<unsigned>(jamn::proto::kCurrentProtoMajor));
+            } else if (client->status().failure == jamn::session::JoinFailure::kSessionEnded) {
+                // Still an exit 7 - this run did not end with a live
+                // session, whatever the reason. But the handshake did
+                // complete, and saying otherwise sends whoever reads this
+                // looking for a join bug that is not there.
+                std::fprintf(stderr, "jamn_app: the host ended the session before this run finished\n");
+            } else {
+                std::fprintf(stderr, "jamn_app: net session never completed its join handshake (%s)\n",
+                             JoinFailureText(client->status().failure));
+            }
+            return 7;
+        }
+        // Another way to exit 0 having proven nothing: a client that joined
+        // but was told about nobody has not been told about the host
+        // either, and the host is the one peer a client is guaranteed to
+        // have. This is the check that would have caught the host being
+        // invisible in every client's roster - the roster is otherwise
+        // never consulted by an automated run, only by a person looking at
+        // a window.
+        if (client->PeerCount() == 0) {
+            std::fprintf(stderr,
+                         "jamn_app: net session joined but was never told about the host\n");
+            return 8;
+        }
     }
     if (delivered == 0 || noteOns == 0 || noteOffs == 0) {
         std::fprintf(stderr, "jamn_app: net session connected but exchanged no notes\n");
@@ -701,8 +1079,27 @@ int RunHeadless(int argc, char* argv[], const NetOptions& netOptions) {
     jamn::dsp::JamAudio audio;
     jamn::platform::JuceAudioDevice device;
 
+    // The gain and the trigger go *inside* the prepare lambda, not before
+    // Open, and the ordering is load-bearing rather than stylistic.
+    // MasterBus::Prepare does currentGain_ = targetGain_, so SetGain before
+    // Prepare starts flat at 0.5 while SetGain after it ramps 1.0 -> 0.5
+    // over ramp::kRampSeconds - two different signals. This reproduces the
+    // Prepare -> SetGain -> Trigger sequence of the FileAudioDevice render
+    // below exactly, so the two are comparable sample for sample.
+    //
+    // prepare_ fires from audioDeviceAboutToStart with no callback in
+    // flight and before any block, so the trigger is still drained on the
+    // first Process and the blip starts at frame 0.
+    const bool blip = deviceOptions.blip;
     const std::string error =
-        device.Open(2, [&audio](double sampleRate, int) { audio.Prepare(sampleRate); },
+        device.Open(2,
+                    [&audio, blip](double sampleRate, int) {
+                        audio.Prepare(sampleRate);
+                        if (blip) {
+                            audio.SetGain(0.5f);
+                            audio.Trigger();
+                        }
+                    },
                     [&audio](float* const* out, int numChannels, int numFrames) {
                         audio.Process(out, numChannels, numFrames);
                     },
@@ -719,7 +1116,7 @@ int RunHeadless(int argc, char* argv[], const NetOptions& netOptions) {
         // during one threw away the entire measurement. Phase 0's xrun
         // acceptance is five minutes and criterion #5's soak is sixty, so
         // "interrupting loses everything" is not a small wart.
-        HoldDeviceOpen(deviceOptions.holdMs);
+        HoldDeviceOpen(deviceOptions.holdMs, &device, deviceOptions.frames);
     }
     device.Close();
     PrintBlockTiming(device);
@@ -733,6 +1130,14 @@ int RunHeadless(int argc, char* argv[], const NetOptions& netOptions) {
                                      g_interrupted.load(std::memory_order_relaxed));
     }
 
+    // The reset is load-bearing once --device-blip exists, and a no-op
+    // without it. MasterBus::Prepare does currentGain_ = targetGain_, and
+    // the device path above has already left targetGain_ at 0.5 - so
+    // without this the render below starts flat at 0.5 while the device
+    // path ramped 1.0 -> 0.5, and the two are no longer the same signal.
+    // With no blip, targetGain_ is still 1.0 here and this changes nothing,
+    // so jamn_app_smoke and every existing --out render stay byte-identical.
+    audio.SetGain(1.0f);
     audio.Prepare(48000.0);
     audio.SetGain(0.5f);
     audio.Trigger();
@@ -842,6 +1247,13 @@ public:
             },
             g_deviceOptions.blockSize, g_deviceOptions.sampleRate, g_deviceOptions.name);
 
+        // **The diagnostics panel needs this, not just the log.**
+        // AudioRuntime::Service runs only from the device callback, so with
+        // no device nothing is ever published and every number the panel
+        // could show would be a permanent zero - which reads as broken
+        // timing rather than as a missing sound card.
+        audioDeviceOpen_ = error.empty();
+
         if (!error.empty()) {
             // No sound card is not a fatal condition - the window still
             // opens and the controls still work, they just make no noise.
@@ -868,14 +1280,31 @@ public:
         // Local only, and deliberately: panic silences this machine, it
         // does not reach across the wire and mute anyone else's playing.
         content->onPanicClicked = [this] { audioSession_.RequestPanic(); };
+        // A pull, so the net thread never reaches a Component. The bus
+        // outlives the panel: it is a member declared before window_, and
+        // shutdown() resets window_ last of all - after net_ and session_,
+        // so the publisher is already gone when the reader dies.
+        content->SetSessionSnapshotSource([this] { return snapshotBus_.Read(); });
+        // Same shape, different producer: this one drains a ring the *audio*
+        // thread fills. audioSession_ is declared before window_ and
+        // shutdown() resets window_ last, so the producer outlives the
+        // reader here too.
+        content->SetDiagnosticsSnapshotSource([this] { return ReadDiagnostics(); });
+        content->onSessionPollTick = [this] { OnSessionPollTick(); };
+        content->onTextEntryFocusChanged = [this](bool hasFocus) { OnTextEntryFocusChanged(hasFocus); };
+        content->onJoinRequested = [this](const std::string& address) { JoinFromWindow(address); };
         // The slider is constructed with dontSendNotification (see
         // jam_window_content.cpp), so onGainChanged never fires on its
         // own for the initial value - without this, MasterBus would sit
         // at its own default (unity) while the slider displays kDefaultGain.
         audio_.SetGain(jamn::ui::JamWindowContent::kDefaultGain);
+        // Borrowed, not owned - the window takes ownership below and
+        // outlives every callback that reaches back through this.
+        content_ = content.get();
         window_ = std::make_unique<MainWindow>(getApplicationName(), std::move(content));
 
-        StartNetSession();
+        StartKeyCapture();
+        StartNetSession(netOptions_);
     }
 
     void shutdown() override {
@@ -893,7 +1322,21 @@ public:
         // which was correct right up until T5.3 gave the audio callback a
         // reason to touch runtime_ - after which it was a use-after-free
         // that a null check happened to mask most of the time.
+        // First: its callbacks reach SubmitLocalNote, which touches
+        // audioSession_ and runtime_, so nothing may still be arriving
+        // from the keyboard once either of those is being torn down.
+        keyCapture_.Stop();
+        // Alongside it, and for the same reason: the panel's tick reaches
+        // OnSessionPollTick, and nothing of ours should run part-way
+        // through this function. window_ is reset last, at the bottom, so
+        // without this the timer would keep firing across every line
+        // below - including one that could raise a dialog on the way out.
+        if (content_ != nullptr) content_->StopSessionPolling();
         net_.reset();
+        // After net_, never before: the net thread is the only thing that
+        // reaches this, so it cannot go while that thread might still be
+        // running. Before transport_, which it borrows.
+        session_.reset();
         device_.Close();
         runtime_.reset();
         transport_.reset();
@@ -924,6 +1367,13 @@ private:
     // is not - so inventing a curve here would be a number with no input
     // behind it.
     static constexpr std::uint8_t kLocalVelocity = 100;
+
+    // How long a connect may go unanswered before the panel says so.
+    // Longer than ENet's own give-up, so a real kDisconnected is preferred
+    // whenever one arrives and this only fires when nothing ever will. The
+    // exact ENet figure is worth measuring at the machine rather than
+    // asserted here.
+    static constexpr std::int64_t kConnectDeadlineMs = 8000;
 
     // **The one message-thread entry point every local input source
     // funnels through**, and the reason the ring below it needs no merge
@@ -991,16 +1441,18 @@ private:
     // else's; local monitoring is not, so the early return would now make
     // a solo player silent. AudioRuntime::Service takes the null.
     //
-    // The `runtime_` read is formally a race: initialise() opens the
-    // device before StartNetSession() assigns it, so this thread reads a
-    // pointer the message thread writes once, later. Neither sanitizer
-    // preset can see it - both are core-only scope, and this file is not
-    // in it - so it is written down here rather than left to be
-    // rediscovered. Benign in practice on every platform this targets (an
-    // aligned pointer word), and the fix if it ever stops being benign is
-    // an atomic in this class, not a lock on the audio thread.
+    // **Reads runtimeForAudio_, never runtime_.** The owning unique_ptr is
+    // the message thread's, and until T6.2b the read of it here was a
+    // documented benign race: initialise() opened the device before
+    // StartNetSession() assigned it, once, early. Joining from the window
+    // turns that single early write into one that can land at any moment
+    // while this callback is running, so it stops being benign by
+    // inspection and gets the atomic that comment already prescribed.
+    // Neither sanitizer preset can see this file - both are core-only
+    // scope - so the reasoning is written down rather than left to a tool
+    // that will not run on it.
     void DispatchNotes(int numFrames) {
-        jamn::engine::PeerRuntime* runtime = runtime_.get();
+        jamn::engine::PeerRuntime* runtime = runtimeForAudio_.load(std::memory_order_acquire);
 
         // Its own frame counter and clock read rather than
         // JuceAudioDevice's: the device's pair is a measurement taken for
@@ -1018,14 +1470,15 @@ private:
         for (std::size_t index = 0; index < count; ++index) {
             const jamn::engine::AudioRuntime::Note& note = notes[index];
 
-            // **Slot first, peer id second**, and the order matters.
-            // Local input owns no slot, so a note that has one belongs to
-            // a strip; a note without one is the local monitor's if its
-            // peer says so, and skipped otherwise (a remote note whose
-            // peer had already left its slot). Testing the peer id first
-            // would misroute panic's all-notes-off for an *empty* slot,
-            // because PeerRuntime::kNoPeer and kLocalPeerId are the same
-            // 0xFFFF - the slot is the unambiguous half of the pair.
+            // **Slot first, peer id second.** Local input owns no slot, so
+            // a note that has one belongs to a strip; a note without one is
+            // the local monitor's if its peer says so, and skipped
+            // otherwise (a remote note whose peer had already left its
+            // slot). EventScheduler::kLocalPeerId and PeerRuntime::kNoPeer
+            // are distinct values now, so peer id alone would also route
+            // this correctly - the order is kept because the slot is still
+            // the more direct answer to "whose strip is this," not because
+            // testing peer id first would misroute anything anymore.
             jamn::dsp::IInstrument* instrument = nullptr;
             if (note.slot < jamn::core::kMaxPeers) {
                 instrument = audio_.peers().strip(note.slot).instrument();
@@ -1048,23 +1501,289 @@ private:
         }
     }
 
-    void StartNetSession() {
-        if (netOptions_.role == NetOptions::Role::kNone) return;
+    // The computer keyboard, wired to the same entry point the piano
+    // uses. Everything with a decision in it - rollover, auto-repeat,
+    // which key is which note - is KeyNoteInput's, in a class with no
+    // JUCE and no OS types that `ctest -L app` can see; what is left here
+    // is handing its events on.
+    //
+    // Called after the window exists, because the handle it needs is the
+    // window's. Not fatal if it fails or if this platform has no backend
+    // yet: the window still opens and the piano still plays, the same
+    // stance as a missing sound card.
+    void StartKeyCapture() {
+        std::size_t rawCodeCount = 0;
+        const std::uint32_t* rawCodes = jamn::platform::KeyCapture::LayoutRawCodes(rawCodeCount);
+        // stderr rather than DBG for all three of these: DBG compiles out
+        // of a release build, and "why is the keyboard doing nothing" is
+        // exactly the question someone asks of a build they did not
+        // compile themselves.
+        if (rawCodes == nullptr || rawCodeCount == 0) {
+            std::fprintf(stderr, "jamn_app: no keyboard capture backend on this platform - the piano still plays\n");
+            return;
+        }
 
+        std::array<jamn::platform::KeyBinding, jamn::platform::kKeyPositions> bindings{};
+        const std::size_t bound =
+            jamn::platform::BuildBindings(rawCodes, rawCodeCount, bindings.data(), bindings.size());
+        keyInput_.SetBindings(bindings.data(), bound);
+
+        juce::ComponentPeer* peer = window_ != nullptr ? window_->getPeer() : nullptr;
+        if (peer == nullptr) {
+            std::fprintf(stderr, "jamn_app: no window peer - keyboard input unavailable\n");
+            return;
+        }
+
+        const std::string error = keyCapture_.Start(
+            peer->getNativeHandle(),
+            [this](std::uint32_t rawCode, bool pressed) {
+                // Dropped entirely rather than fed to keyInput_: swallowing
+                // only the note would leave the key recorded as held, and
+                // the release that never came would be a stuck note.
+                // OnTextEntryFocusChanged already released whatever was
+                // down when focus arrived.
+                if (textEntryHasFocus_) return;
+
+                jamn::platform::KeyNoteInput::Event event;
+                if (!keyInput_.OnKey(rawCode, pressed, event)) return;
+                SubmitLocalNote(event.kind == jamn::platform::KeyNoteInput::Event::Kind::kNoteOn
+                                    ? jamn::proto::NoteEventKind::kNoteOn
+                                    : jamn::proto::NoteEventKind::kNoteOff,
+                                event.pitch);
+            },
+            [this] {
+                // Focus lost with keys down. Their releases will never
+                // arrive, so they are ended here rather than left ringing
+                // until the window comes back.
+                ReleaseAllHeldKeys();
+            });
+
+        if (!error.empty()) {
+            std::fprintf(stderr, "jamn_app: keyboard capture unavailable: %s - the piano still plays\n",
+                         error.c_str());
+        }
+    }
+
+    // True if a session is now starting. **Join once per run**, and the
+    // reason is structural rather than cautious: EnetTransport::Connect
+    // creates its host with a single peer slot and ENet is single-threaded,
+    // so a second attempt from this thread would both race the net thread
+    // inside Poll and have no slot to use.
+    //
+    // The build order below is the constraint that makes a deferred join
+    // safe at all - transport_ -> runtime_ -> session_ -> the host's own
+    // peer id -> publish -> net_->Start() - and it is exactly the order
+    // this function already ran in when it could only be called from
+    // initialise().
+    bool StartNetSession(const NetOptions& options) {
+        if (transport_ != nullptr) return false;
+        if (options.role == NetOptions::Role::kNone) return false;
+
+        netOptions_ = options;
         transport_ = std::make_unique<jamn::net::EnetTransport>();
-        if (!OpenTransport(*transport_, netOptions_)) {
+        if (!OpenTransport(*transport_, options)) {
             // Same stance as a missing sound card: the window still opens
             // and the local controls still work, they just have nobody to
             // play with.
+            //
+            // Retryable, unlike everything after this point: the ENetHost
+            // died with the transport, so the slot argument above does not
+            // apply and the join control stays live. The panel says so;
+            // this path is also the only failure the snapshot bus can never
+            // carry, since nothing ever reached the net thread.
             transport_.reset();
-            return;
+            return false;
         }
         runtime_ = std::make_unique<jamn::engine::PeerRuntime>(*transport_, NowUs());
+        // Before net_->Start(), and it has to be: once the thread is running
+        // a kConnected can arrive at any moment, and a client that has not
+        // yet been given somewhere to send its Join would miss it.
+        session_ = std::make_unique<SessionSide>(*transport_, options, &snapshotBus_);
+        // A host assigns ids and is never assigned one, so nothing else
+        // would ever set this and its packets would go out stamped 0 while
+        // it announces itself as kHostPeerId. Still on the message thread
+        // and still before net_->Start(), so this is not a cross-thread
+        // write to a plain field the net thread reads.
+        if (session_->IsHost()) runtime_->SetLocalPeerId(jamn::core::kHostPeerId);
+        runtime_->SetPeerEventCallback([this](jamn::net::PeerId link, jamn::net::PeerEvent event) {
+            session_->OnPeerEvent(link, event);
+        });
+        runtime_->SetControlPacketCallback(
+            [this](jamn::net::PeerId from, jamn::core::ByteReader& packet) {
+                session_->OnControlPacket(*runtime_, from, packet);
+            });
+        // Released here, and the position is the whole point: after the
+        // runtime and both its callbacks are fully built, and before any
+        // other thread exists that could observe it. Same reasoning as the
+        // session_ line above.
+        runtimeForAudio_.store(runtime_.get(), std::memory_order_release);
         net_ = std::make_unique<jamn::engine::NetThread>(*runtime_);
         net_->Start();
         // The audio thread drains runtime_->crossing() from
         // DispatchNotes above, which is the only consumer - the
         // single-consumer half of NoteCrossing's SPSC contract.
+
+        // Armed for a client only. A host has nothing to wait for, and the
+        // deadline exists because SessionClient cannot report one: it
+        // ignores a kDisconnected for any link that is not hostLink_, and
+        // hostLink_ is only set on kConnected - so an address that never
+        // answers leaves its failure at kNone forever, and the client is
+        // never even told which address it is dialling.
+        joinDeadlineUs_ =
+            options.role == NetOptions::Role::kConnect ? NowUs() + kConnectDeadlineMs * 1000 : 0;
+        return true;
+    }
+
+    // The window's Join. Parses with ParseHostPort rather than a second
+    // parser of its own, so the CLI's --connect and this field accept
+    // exactly the same spellings - which is what that function's own
+    // comment asked for.
+    void JoinFromWindow(const std::string& address) {
+        // Should be unreachable - the panel disables its controls for
+        // every state but kSolo - but the wrong message is worse than none
+        // if it ever is not.
+        if (transport_ != nullptr) return;
+
+        NetOptions options;
+        options.role = NetOptions::Role::kConnect;
+        if (!ParseHostPort(address.c_str(), options.host, options.port)) {
+            ReportAddressError("Not a host:port address: " + address);
+            return;
+        }
+        if (!StartNetSession(options)) {
+            ReportAddressError("Could not reach " + address + ". Try another address.");
+        }
+    }
+
+    void ReportAddressError(const std::string& message) {
+        if (content_ != nullptr) content_->SetSessionAddressError(message);
+    }
+
+    // The message thread's tick, fired by the session panel's timer before
+    // it pulls the snapshot - so a deadline that expires here is displayed
+    // on this tick rather than the next.
+    void OnSessionPollTick() {
+        CheckConnectDeadline();
+        MaybeShowRefusal();
+    }
+
+    void CheckConnectDeadline() {
+        if (joinDeadlineUs_ == 0) return;
+        // Anything the net thread published moved us out of kConnecting and
+        // carries better information than this guess does.
+        if (snapshotBus_.state() != jamn::ui::SessionSnapshot::State::kConnecting) {
+            joinDeadlineUs_ = 0;
+            return;
+        }
+        if (NowUs() < joinDeadlineUs_) return;
+
+        // The one place the message thread writes the bus. Not a
+        // synchronisation problem - every field is atomic - but it does
+        // mean two writers, so it is deliberately last-write-wins: a real
+        // kConnected or a refusal arriving afterwards overwrites this and
+        // should, being the truth rather than a timeout.
+        joinDeadlineUs_ = 0;
+        snapshotBus_.PublishState(jamn::ui::SessionSnapshot::State::kNoAnswer);
+    }
+
+    // A refusal is the one outcome the status line is not enough for: it is
+    // terminal for the run, and the reason (a protocol major this build
+    // cannot speak) is something the player has to act on outside JamN.
+    //
+    // Noticed on this tick rather than pushed from the net thread through
+    // MessageManager::callAsync: a lambda capturing `this` cannot be
+    // cancelled, and unlike PlayNote's 250ms callAfterDelay a dialog can
+    // outlive shutdown. One crossing, no dangling `this`, and "cannot fire
+    // twice" is a message-thread flag rather than an argument about timing.
+    //
+    // kNoAnswer and kSessionEnded deliberately get no dialog: one is this
+    // process's own guess, and the other is somebody closing their window.
+    void MaybeShowRefusal() {
+        if (shownRefusal_) return;
+        if (snapshotBus_.state() != jamn::ui::SessionSnapshot::State::kRefused) return;
+
+        const jamn::ui::SessionSnapshot snapshot = snapshotBus_.Read();
+        const std::string message = jamn::ui::RefusalMessage(
+            snapshot.outcome, snapshot.hostProtoMajor, snapshot.ourProtoMajor);
+        if (message.empty()) return;
+
+        shownRefusal_ = true;
+        // No callback at all, deliberately - see above.
+        juce::NativeMessageBox::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                    "JamN: could not join", message);
+    }
+
+    // Every held key released and no new ones accepted while the join
+    // field has focus. KeyCapture selects key events on the X11 *window*,
+    // not on whichever JUCE child has keyboard focus, so without this every
+    // digit typed into an address would also play a note.
+    void OnTextEntryFocusChanged(bool hasFocus) {
+        textEntryHasFocus_ = hasFocus;
+        if (hasFocus) ReleaseAllHeldKeys();
+    }
+
+    void ReleaseAllHeldKeys() {
+        std::array<jamn::platform::KeyNoteInput::Event, jamn::platform::KeyNoteInput::kMaxHeldKeys> released{};
+        const std::size_t count = keyInput_.ReleaseAll(released.data(), released.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            SubmitLocalNote(jamn::proto::NoteEventKind::kNoteOff, released[index].pitch);
+        }
+    }
+
+    // Message thread, on the window's poll tick, and the only place that sees
+    // both the engine's snapshot and the panel's - the same mapping job
+    // SessionSnapshotBus does for the roster, and for the same no-edge
+    // reason (jamn_ui links only JUCE).
+    //
+    // **Drains to the newest and keeps it.** The ring refuses a push when
+    // full rather than overwriting, so a reader that skipped ticks would come
+    // back to the oldest snapshots it ever had - and a tick that finds
+    // nothing new should redisplay what it last had rather than blank the
+    // panel, since producer and consumer both run at ~10Hz and will not stay
+    // in step.
+    jamn::ui::DiagnosticsSnapshot ReadDiagnostics() {
+        static_assert(jamn::ui::DiagnosticsSnapshot::kMaxRows == jamn::core::kMaxPeers,
+                      "the diagnostics panel's row array must hold every peer the engine can");
+
+        jamn::engine::AudioRuntime::DiagnosticsSnapshot fresh;
+        bool arrived = false;
+        while (audioSession_.PopDiagnostics(fresh)) arrived = true;
+
+        if (arrived) {
+            // Rebuilt rather than patched, so a departed peer's row cannot
+            // survive as a leftover on this side of the mapping either.
+            diagnostics_ = jamn::ui::DiagnosticsSnapshot{};
+            diagnostics_.haveData = true;
+            diagnostics_.scheduledCount = fresh.scheduledCount;
+            diagnostics_.heldCount = fresh.heldCount;
+            diagnostics_.notesRejectedByScheduler = fresh.notesRejectedByScheduler;
+            diagnostics_.peersExhausted = fresh.peersExhausted;
+
+            for (std::size_t slot = 0; slot < jamn::core::kMaxPeers; ++slot) {
+                const jamn::engine::AudioRuntime::PeerDiagnostics& row = fresh.peers[slot];
+                // kNoPeer becomes a `present` flag here: jamn_ui cannot see
+                // the reserved id to compare against, so this is the one
+                // place that knows what an empty slot looks like.
+                if (row.peer == jamn::engine::PeerRuntime::kNoPeer) continue;
+
+                jamn::ui::DiagnosticsRow& out = diagnostics_.rows[slot];
+                out.present = true;
+                out.peerId = row.peer;
+                out.p99TransitUs = row.p99TransitUs;
+                out.playoutTargetUs = row.playoutTargetUs;
+                out.publishedOffsetUs = row.publishedOffsetUs;
+                out.offsetLocked = row.offsetLocked;
+                out.inboundDepth = row.inboundDepth;
+                out.inboundDropped = row.inboundDropped;
+                out.lateDrops = row.lateDrops;
+            }
+        }
+
+        // Stamped every tick rather than once with the rest: it is the field
+        // that explains why no snapshot ever arrives, so it has to be right
+        // on the ticks where nothing did.
+        diagnostics_.audioDeviceOpen = audioDeviceOpen_;
+        return diagnostics_;
     }
 
     // Declaration order is load-bearing twice over: device_ is destroyed
@@ -1084,15 +1803,53 @@ private:
     // pointer to it and the audio thread must never reach it destroyed.
     jamn::dsp::TestToneInstrument localInstrument_;
     jamn::engine::AudioRuntime audioSession_;
+    // The panel's view of audioSession_'s ring, kept between ticks because
+    // the two run at the same rate and will not stay in step. Message thread
+    // only, and declared here so it outlives window_ the way snapshotBus_
+    // does.
+    jamn::ui::DiagnosticsSnapshot diagnostics_;
+    // Whether device_.Open succeeded. The panel says so rather than showing a
+    // table of permanent zeroes.
+    bool audioDeviceOpen_ = false;
     // Audio thread only, reset at every device start.
     std::int64_t audioFrames_ = 0;
     // Message thread only - which button clicks are.
     std::size_t nextNote_ = 0;
     jamn::platform::JuceAudioDevice device_;
+    // Declared before window_, so it is destroyed after it: the capture's
+    // callbacks reference this object, and its own destructor stops them
+    // - but the window they watch must not have gone first.
+    jamn::platform::KeyNoteInput keyInput_;
+    jamn::platform::KeyCapture keyCapture_;
+    // Before window_, so it is destroyed after it: the panel polls this
+    // from its timer, and the panel dies with the window.
+    SessionSnapshotBus snapshotBus_;
+    // Message thread. Non-zero only while a connect is outstanding.
+    std::int64_t joinDeadlineUs_ = 0;
+    // Message thread. True while the join field has keyboard focus.
+    bool textEntryHasFocus_ = false;
+    // Message thread. What makes the refusal dialog fire exactly once.
+    bool shownRefusal_ = false;
     std::unique_ptr<jamn::net::EnetTransport> transport_;
     std::unique_ptr<jamn::engine::PeerRuntime> runtime_;
+    // What the audio thread reads instead of runtime_.get(). The owning
+    // pointer stays message-thread-only; this is published once, with
+    // release, after the object it points at is completely built. It is
+    // never cleared: shutdown() stops both threads before runtime_ is
+    // destroyed, so there is no window in which clearing it would help,
+    // and a store racing a live audio callback would be the very thing
+    // being fixed here.
+    std::atomic<jamn::engine::PeerRuntime*> runtimeForAudio_{nullptr};
+    // After transport_ and before net_, so the backstop destruction order
+    // matches what shutdown() does explicitly: the net thread goes first,
+    // then this, then what it borrows.
+    std::unique_ptr<SessionSide> session_;
     std::unique_ptr<jamn::engine::NetThread> net_;
     std::unique_ptr<MainWindow> window_;
+    // Borrowed from window_, which owns it. Null until initialise() has
+    // built it, and never dangling: it dies with the window, and every
+    // path that reaches it is one of the window's own callbacks.
+    jamn::ui::JamWindowContent* content_ = nullptr;
 };
 
 juce::JUCEApplicationBase* CreateJamnApplication() {

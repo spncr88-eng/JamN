@@ -13,7 +13,7 @@ namespace jamn::proto {
 enum class MessageType : std::uint16_t {
     kJoin = 1,               // Built (Hello) - channel 0 Control.
     kLeave = 2,              // Built (Leave) - channel 0 Control.
-    kSessionConfig = 3,      // Built (reserved SyncMode field) - channel 0 Control.
+    kSessionConfig = 3,      // Built (accepted-Join reply) - channel 0 Control.
     kTempoMap = 4,           // Reserved - channel 0 Control.
     kTransport = 5,          // Reserved - channel 0 Control.
     kMixer = 6,              // Reserved - channel 0 Control.
@@ -23,6 +23,7 @@ enum class MessageType : std::uint16_t {
     kClockPing = 10,         // Built - channel 1 Realtime.
     kClockPong = 11,         // Built - channel 1 Realtime.
     kPeerStats = 12,         // Reserved - channel 1 Realtime.
+    kPeerJoined = 13,        // Built (PeerJoined) - channel 0 Control.
 };
 
 }  // namespace jamn::proto

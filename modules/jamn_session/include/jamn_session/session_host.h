@@ -6,6 +6,7 @@
 #include <string>
 
 #include "jamn_core/byte_reader.h"
+#include "jamn_core/session_limits.h"
 #include "jamn_net/transport.h"
 #include "jamn_proto/hello.h"
 #include "jamn_proto/leave.h"
@@ -82,15 +83,43 @@ private:
 
     void SendLeave(jamn::net::PeerId link, std::uint16_t peerId, jamn::proto::LeaveReason reason);
 
-    // Host-assigned protocol peer_id. Starts at 1: 0 is PacketHeader's
-    // default, so a peer that never had one assigned must not collide with
-    // a peer that did.
+    // The reply to an accepted Join, and the only thing that tells a peer
+    // what peer_id it was assigned. Without it the peer keeps PeerRuntime's
+    // default of 0 while this host has assigned from 2 upward, so every
+    // control packet it sends fails HandleControlPacket's identity check -
+    // silently, because note bursts ride channel 1 and carry on regardless.
+    void SendSessionConfig(jamn::net::PeerId link, std::uint16_t peerId, std::uint8_t negotiatedMinor);
+
+    void SendPeerJoined(jamn::net::PeerId link, std::uint16_t peerId, std::uint8_t negotiatedMinor);
+
+    // Both directions of an arrival, in one pass: everyone already here is
+    // told about the newcomer, and the newcomer is told about each of them.
+    // Same message type for both, so "catch up" and "keep up" cannot drift
+    // into two formats saying the same thing.
+    //
+    // Also announces *this host* to the newcomer, which is the one thing
+    // the roster walk cannot do - see the note at the call site.
+    //
+    // Call *after* MarkJoined - the newcomer is skipped by link, so it is
+    // never told about itself.
+    void AnnounceArrival(jamn::net::PeerId link, std::uint16_t peerId, std::uint8_t negotiatedMinor);
+
+    // Tells everyone still joined that peerId is gone. Departures reuse
+    // Leave rather than needing a message of their own, which is what
+    // leave.h has always described the host as doing.
+    void AnnounceDeparture(jamn::net::PeerId link, std::uint16_t peerId, jamn::proto::LeaveReason reason);
+
+    // Host-assigned protocol peer_id. Starts at kHostPeerId + 1, skipping
+    // two values for two different reasons: 0 is PacketHeader's default, so
+    // a peer that never had one assigned must not collide with a peer that
+    // did, and kHostPeerId is the host's own (jamn_core/session_limits.h).
+    // Only those two are carved out - 0xFFFF is still handed out normally.
     std::uint16_t NextPeerId();
 
     jamn::net::ITransport& transport_;
     Roster roster_;
     std::array<std::uint8_t, jamn::proto::Hello::kSessionTokenBytes> sessionToken_{};
-    std::uint16_t nextPeerId_ = 1;
+    std::uint16_t nextPeerId_ = static_cast<std::uint16_t>(jamn::core::kHostPeerId + 1);
     RefusalCallback refusalCallback_;
     JoinCallback joinCallback_;
 };

@@ -26,32 +26,47 @@ int WhitePitch(std::uint8_t lowestPitch, int whiteIndex) {
     return lowestPitch + octave * 12 + kWhiteOffsets[static_cast<std::size_t>(within)];
 }
 
+// Everything PitchAtPoint and paint() both need to know about where a key
+// sits, computed once so a change to one cannot silently disagree with the
+// other - they used to derive this independently, and nothing would have
+// caught the two drifting apart: a click near a black key's edge would
+// have started playing its neighbour instead, with no failing test to say
+// so.
+struct KeyGeometry {
+    double whiteWidth = 0.0;
+    double blackWidth = 0.0;
+    double blackHeight = 0.0;
+};
+
+KeyGeometry ComputeKeyGeometry(int width, int height, int whiteKeyCount) {
+    const double whiteWidth = static_cast<double>(width) / whiteKeyCount;
+    return {whiteWidth, whiteWidth * kBlackWidthRatio, height * kBlackHeightRatio};
+}
+
 }  // namespace
 
 int PitchAtPoint(int width, int height, int x, int y, std::uint8_t lowestPitch, int whiteKeyCount) {
     if (width <= 0 || height <= 0 || whiteKeyCount <= 0) return -1;
     if (x < 0 || y < 0 || x >= width || y >= height) return -1;
 
-    const double whiteWidth = static_cast<double>(width) / whiteKeyCount;
-    const double blackWidth = whiteWidth * kBlackWidthRatio;
-    const double blackHeight = height * kBlackHeightRatio;
+    const KeyGeometry geometry = ComputeKeyGeometry(width, height, whiteKeyCount);
 
     // Black keys first: they are drawn over the white keys' upper part,
     // so in the overlap the black key is what the player sees and what
     // they meant to hit.
-    if (y < blackHeight) {
+    if (y < geometry.blackHeight) {
         for (int whiteIndex = 0; whiteIndex + 1 < whiteKeyCount; ++whiteIndex) {
             if (!kHasBlackToTheRight[static_cast<std::size_t>(whiteIndex % 7)]) continue;
 
             // Centred on the boundary between this white key and the next.
-            const double centre = (whiteIndex + 1) * whiteWidth;
-            if (x >= centre - blackWidth / 2.0 && x < centre + blackWidth / 2.0) {
+            const double centre = (whiteIndex + 1) * geometry.whiteWidth;
+            if (x >= centre - geometry.blackWidth / 2.0 && x < centre + geometry.blackWidth / 2.0) {
                 return WhitePitch(lowestPitch, whiteIndex) + 1;
             }
         }
     }
 
-    int whiteIndex = static_cast<int>(x / whiteWidth);
+    int whiteIndex = static_cast<int>(x / geometry.whiteWidth);
     // Guards the right edge only: x/whiteWidth can round to whiteKeyCount
     // for a point one pixel inside the last key.
     if (whiteIndex >= whiteKeyCount) whiteIndex = whiteKeyCount - 1;
@@ -64,14 +79,13 @@ NoteKeyboard::NoteKeyboard() {
 
 void NoteKeyboard::paint(juce::Graphics& graphics) {
     const auto bounds = getLocalBounds();
-    const double whiteWidth = static_cast<double>(bounds.getWidth()) / kWhiteKeyCount;
-    const double blackWidth = whiteWidth * kBlackWidthRatio;
-    const double blackHeight = bounds.getHeight() * kBlackHeightRatio;
+    const KeyGeometry geometry = ComputeKeyGeometry(bounds.getWidth(), bounds.getHeight(), kWhiteKeyCount);
 
     for (int whiteIndex = 0; whiteIndex < kWhiteKeyCount; ++whiteIndex) {
         const int pitch = WhitePitch(kLowestPitch, whiteIndex);
-        const juce::Rectangle<float> key(static_cast<float>(whiteIndex * whiteWidth), 0.0f,
-                                          static_cast<float>(whiteWidth), static_cast<float>(bounds.getHeight()));
+        const juce::Rectangle<float> key(static_cast<float>(whiteIndex * geometry.whiteWidth), 0.0f,
+                                          static_cast<float>(geometry.whiteWidth),
+                                          static_cast<float>(bounds.getHeight()));
         graphics.setColour(pitch == heldPitch_ ? juce::Colours::lightblue : juce::Colours::white);
         graphics.fillRect(key);
         graphics.setColour(juce::Colours::black);
@@ -84,9 +98,10 @@ void NoteKeyboard::paint(juce::Graphics& graphics) {
         if (!kHasBlackToTheRight[static_cast<std::size_t>(whiteIndex % 7)]) continue;
 
         const int pitch = WhitePitch(kLowestPitch, whiteIndex) + 1;
-        const double centre = (whiteIndex + 1) * whiteWidth;
-        const juce::Rectangle<float> key(static_cast<float>(centre - blackWidth / 2.0), 0.0f,
-                                          static_cast<float>(blackWidth), static_cast<float>(blackHeight));
+        const double centre = (whiteIndex + 1) * geometry.whiteWidth;
+        const juce::Rectangle<float> key(static_cast<float>(centre - geometry.blackWidth / 2.0), 0.0f,
+                                          static_cast<float>(geometry.blackWidth),
+                                          static_cast<float>(geometry.blackHeight));
         graphics.setColour(pitch == heldPitch_ ? juce::Colours::steelblue : juce::Colours::black);
         graphics.fillRect(key);
     }

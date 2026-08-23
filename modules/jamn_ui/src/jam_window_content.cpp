@@ -39,6 +39,42 @@ JamWindowContent::JamWindowContent() {
         }
     };
 
+    // Forwarded on the same principle as the piano's.
+    addAndMakeVisible(session_);
+    session_.onJoinRequested = [this](const std::string& address) {
+        if (onJoinRequested) {
+            onJoinRequested(address);
+        }
+    };
+    session_.onTextEntryFocusChanged = [this](bool hasFocus) {
+        if (onTextEntryFocusChanged) {
+            onTextEntryFocusChanged(hasFocus);
+        }
+    };
+    // One tick drives both panels. The diagnostics pull is unconditional -
+    // **not gated on diagnosticsVisible_** - because the source drains a ring
+    // that refuses rather than overwrites when full: a reader that stopped
+    // draining while hidden would return to the four oldest snapshots it ever
+    // had and keep showing them.
+    //
+    // **This leans on onPollTick firing before SessionPanel's own
+    // `if (!snapshotSource_) return;`**, which its declaration states as the
+    // contract. The dependency is invisible from that side: moving the
+    // callback below that check would stop the diagnostics drain whenever
+    // the *session* source happens to be unset, and the symptom would be a
+    // timing panel frozen on its first four snapshots, nowhere near the edit.
+    session_.onPollTick = [this] {
+        if (onSessionPollTick) {
+            onSessionPollTick();
+        }
+        diagnostics_.Poll();
+    };
+
+    addChildComponent(diagnostics_);
+
+    diagnosticsButton_.onClick = [this] { SetDiagnosticsVisible(!diagnosticsVisible_); };
+    addAndMakeVisible(diagnosticsButton_);
+
     // So Escape has somewhere to land. JUCE bubbles an unhandled key press
     // from the focused component up through its parents, so this catches
     // it whether focus sits on a child control or on nothing in
@@ -46,7 +82,38 @@ JamWindowContent::JamWindowContent() {
     // since NoteKeyboard does not want focus itself.
     setWantsKeyboardFocus(true);
 
-    setSize(620, 300);
+    // Taller than T6.1's 620x300 by exactly the session strip plus its
+    // gap, so the piano keeps the height it already had.
+    setSize(620, kBaseHeight);
+}
+
+void JamWindowContent::SetDiagnosticsVisible(bool visible) {
+    diagnosticsVisible_ = visible;
+    diagnostics_.setVisible(visible);
+    // Grow by exactly the panel plus its gap, so nothing already on screen
+    // changes size - the same rule the session strip followed. MainWindow
+    // took its content with useBoundsForContentComponent, so resizing here
+    // resizes the window.
+    setSize(getWidth(), kBaseHeight + (visible ? kDiagnosticsHeight + kSectionGap : 0));
+    // The panel may have been hidden while snapshots were arriving, so what
+    // it holds is current but has never been drawn.
+    if (visible) diagnostics_.repaint();
+}
+
+void JamWindowContent::SetSessionSnapshotSource(std::function<SessionSnapshot()> source) {
+    session_.SetSnapshotSource(std::move(source));
+}
+
+void JamWindowContent::SetSessionAddressError(const std::string& message) {
+    session_.SetAddressError(message);
+}
+
+void JamWindowContent::SetDiagnosticsSnapshotSource(std::function<DiagnosticsSnapshot()> source) {
+    diagnostics_.SetSnapshotSource(std::move(source));
+}
+
+void JamWindowContent::StopSessionPolling() {
+    session_.StopPolling();
 }
 
 void JamWindowContent::FirePanic() {
@@ -72,8 +139,23 @@ void JamWindowContent::resized() {
     // Panic takes the right third and sits apart from the blip button, so
     // it is not somewhere a hand lands by accident.
     panicButton_.setBounds(buttonRow.removeFromRight(buttonRow.getWidth() / 3).reduced(4, 0));
+    // The toggle sits next to it rather than beside Blip: it is a thing you
+    // look for deliberately, not one you hit while playing.
+    diagnosticsButton_.setBounds(buttonRow.removeFromRight(buttonRow.getWidth() / 3).reduced(4, 0));
     blipButton_.setBounds(buttonRow);
     bounds.removeFromTop(20);
+    // Above the slider: who is here is read more often than the gain is
+    // changed, and a strip that moves as peers arrive would push the
+    // controls beneath it around.
+    session_.setBounds(bounds.removeFromTop(140));
+    bounds.removeFromTop(20);
+    // Directly under the strip it explains, and only when shown - the space
+    // is not reserved, so the window with it hidden is exactly the window
+    // T6.2 left behind.
+    if (diagnosticsVisible_) {
+        diagnostics_.setBounds(bounds.removeFromTop(kDiagnosticsHeight));
+        bounds.removeFromTop(kSectionGap);
+    }
     volumeSlider_.setBounds(bounds.removeFromTop(40));
     bounds.removeFromTop(20);
     // Whatever is left, so the keys grow with the window rather than

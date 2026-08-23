@@ -47,12 +47,12 @@ namespace jamn::engine {
 //   - SubmitLocalEvent() is the **message thread**, and is the only method
 //     safe to call from anywhere but the net thread. It is the single
 //     producer of an SpscRing the net thread drains.
-//   - crossing() and PeerAt/PublishedOffsetUs/ReLockGeneration are for the
-//     **audio thread**: one SpscRing lane plus three atomics per peer slot,
-//     published by the net thread and never mutated by the reader. All of
-//     them are indexed by *slot*, not by PeerId, precisely so the audio
-//     thread never has to walk a peer table the net thread is concurrently
-//     mutating.
+//   - crossing() and PeerAt/PublishedOffsetUs/OffsetIsLocked/
+//     ReLockGeneration/OccupancyGeneration are for the **audio thread**: one
+//     SpscRing lane plus five atomics per peer slot, published by the net
+//     thread and never mutated by the reader. All of them are indexed by
+//     *slot*, not by PeerId, precisely so the audio thread never has to walk
+//     a peer table the net thread is concurrently mutating.
 class PeerRuntime {
 public:
     static constexpr std::size_t kMaxPeers = jamn::core::kMaxPeers;
@@ -77,8 +77,11 @@ public:
     // T4.3 narrows this to the negotiated per-peer value.
     static constexpr std::size_t kDefaultMaxRealtimePayload = 1364;
 
-    // A slot with no peer in it. 0xFFFF is already reserved as
-    // EventScheduler::kLocalPeerId and so is never a real remote link.
+    // A slot with no peer in it. Distinct from
+    // EventScheduler::kLocalPeerId (0xFFFE) - see that constant's comment
+    // for why the two are no longer the same value. Real link ids stay far
+    // below both: a host's ENet peer array is sized kMaxPeers and a
+    // client's is sized 1, so 0xFFFF was, and remains, never a real one.
     static constexpr jamn::net::PeerId kNoPeer = 0xFFFF;
 
     // Counters, not correctness state - a test asserts on them and Wave 6's
@@ -193,11 +196,31 @@ public:
 
     // Bumped once per ClockSync re-lock. The audio thread compares it
     // against its own last-seen value each block and, on a change, flushes
-    // every note it is holding for that peer - a stuck note is worse than a
+    // every note it is holding for that peer and discards the transit history
+    // it measured against the old offset - a stuck note is worse than a
     // dropped one (docs/CLOCK.md). The re-lock itself fires synchronously
     // inside AddSample on the net thread, so this counter is deliberately
     // all the net thread does about it: scheduler state stays audio-owned.
+    //
+    // Bumped *after* the offset and lock-flag stores, which is the mirror of
+    // OccupancyGeneration's rule below: publish first whatever the reader
+    // reads second. A reader takes the generation before the offset, so this
+    // ordering is what lets one that saw a re-lock rely on converting with
+    // the offset that caused it rather than the one it replaced.
     std::uint32_t ReLockGeneration(std::size_t slot) const;
+
+    // Bumped once per occupancy change - every AddPeer and every RemovePeer.
+    // PeerAt alone cannot carry this: a link that leaves and rejoins the same
+    // slot between two audio blocks presents an unchanged id, so a reader
+    // diffing only ids sees no departure and never flushes, releases or
+    // silences the peer that left.
+    //
+    // Monotonic per slot and deliberately never reset, like the counter
+    // above: the audio thread only ever compares it against its own previous
+    // reading, so the magnitude means nothing and a wrap is harmless. Bumped
+    // *before* the slotPeer_ release-store in both paths, which is what lets
+    // a reader that saw the new id rely on having seen the bump too.
+    std::uint32_t OccupancyGeneration(std::size_t slot) const;
 
     // --- Net thread. ---
 
@@ -274,13 +297,22 @@ private:
 
     std::array<PeerSlot, kMaxPeers> slots_{};
 
+    // Set by ClockSync's re-lock callback and consumed by HandleClockPong a
+    // few lines later, which is the whole of its life. Net-thread-only and
+    // deliberately not an atomic: the callback fires synchronously inside
+    // AddSample on this thread, so this is not a channel and carries no
+    // cross-thread meaning - see HandleClockPong for why the bump it defers
+    // has to happen after the two stores below.
+    std::size_t pendingReLockSlot_ = kNoSlot;
+
     // Published by the net thread, read by the audio thread. Separate from
     // slots_ rather than atomics inside it, so the audio thread touches
-    // exactly these three arrays and nothing else in this object.
+    // exactly these five arrays and nothing else in this object.
     std::array<std::atomic<jamn::net::PeerId>, kMaxPeers> slotPeer_{};
     std::array<std::atomic<std::int64_t>, kMaxPeers> slotOffsetUs_{};
     std::array<std::atomic<bool>, kMaxPeers> slotOffsetLocked_{};
     std::array<std::atomic<std::uint32_t>, kMaxPeers> slotReLockGen_{};
+    std::array<std::atomic<std::uint32_t>, kMaxPeers> slotOccupancyGen_{};
 
     std::array<std::uint8_t, kPacketBufferBytes> packetBuffer_{};
     std::array<std::uint8_t, kPacketBufferBytes> valueBuffer_{};

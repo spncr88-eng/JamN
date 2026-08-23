@@ -32,6 +32,154 @@ content, link the doc instead of summarizing it.
 
 ## [Unreleased]
 
+## [0.4] - 2026-08-23
+
+### Added
+
+- A `Timing` button in the window opens a per-peer diagnostics panel: the
+  p99 transit each peer is seeing, the playout delay the jitter buffer is
+  paying for it, the clock offset, and the inbound queue and drop counts.
+  Hidden by default, and the window grows only while it is open. With no
+  working audio device it says so rather than showing zeroes, since the
+  numbers come from the audio callback and there is none.
+
+- `jamn_app --headless` gained `--device-blip`, which plays the startup blip
+  through the audio device rather than only through the offline render, and
+  `--device-frames <n>`, which ends the run once the device has delivered
+  that many frames instead of after `--device-ms`. Together they make a
+  device's output comparable against the same signal rendered offline, which
+  is how the build now checks that audio reaching a real device is correct
+  without anyone listening to it. Neither flag changes a run that does not
+  pass them.
+- The host now appears in every client's session strip, labelled `Host`
+  rather than numbered like a peer. It was previously invisible there: the
+  roster is keyed by transport link and a host has no link to itself, so it
+  had no entry to announce and a client could never name the machine it was
+  joined to. Protocol: `peer_id` 1 is now reserved for the host and clients
+  are assigned from 2 upward; the host announces itself over the existing
+  `PeerJoined` (type 13). Additive - still `proto_major` 1, `proto_minor`
+  0, no byte of the wire format changed. Joined to a host built before
+  this, a client sees no `Host` row and may label an ordinary client as the
+  host; the effect is cosmetic and nothing behavioural depends on it.
+- The window now has a session strip: who is in the room, and an address
+  field to join one without restarting with `--connect`. A join that is
+  refused raises a dialog naming both protocol versions when the host said
+  which, and admits it does not know when the host did not; one that goes
+  unanswered says so after eight seconds. Hosting is still `--listen`, and
+  a run may join once - a failed attempt needs a restart.
+- Peers now complete a real join handshake instead of only opening a
+  socket. A client sends its `Join` on connect and the host answers with
+  the assigned `peer_id` and negotiated minor; arrivals and departures are
+  broadcast, so every peer sees the whole room rather than only the host.
+  A refused client is told the host's protocol major and can say which
+  side is out of date. Protocol: `SessionConfig` (type 3) grew `peer_id`
+  and `negotiated_minor`, and `PeerJoined` (type 13) is new. Both are
+  additive - still `proto_major` 1, `proto_minor` 0, and an older peer
+  skips what it does not recognise.
+- Computer-keyboard note input on Linux: two rows of the keyboard play
+  two octaves, keyed on physical key position so the layout is the same
+  on any configured text layout. Six-key rollover, auto-repeat filtered,
+  and every held key released if the window loses focus. Capture is
+  window-focused, never a global hook, so no input-monitoring privilege
+  is requested. Windows and macOS have no backend yet - those builds
+  keep the on-screen piano and lose nothing else.
+
+### Fixed
+
+- A ping's outgoing timestamp was stamped before the packet actually left the
+  box - it queued at send time but only reached the wire on the *next* poll,
+  a whole poll period late - which biased every peer's clock offset estimate
+  by a constant, roughly half a poll period. Notes were also queued a poll
+  period later than necessary for the same reason. Both now flush
+  immediately. p99 clock-offset error on a one-box loopback reading roughly
+  halves at every poll interval measured. See `docs/CLOCK.md`.
+
+- A peer joining from a machine that had been up longer than yours could go
+  silent for the rest of the session, taking your own notes with it. Their
+  first notes arrive before the two clocks have compared themselves even once,
+  and were scheduled at a time hours away that never came - permanently
+  occupying a queue every peer and your own playing shares. A lossy moment at
+  the wrong instant filled it outright. Those notes now sound immediately
+  instead, and nothing is scheduled further ahead than a second. See
+  `docs/CLOCK.md`.
+
+- A peer who grew extra playout delay from a late note, then stopped playing,
+  used to keep whatever delay they had grown indefinitely - it only came down
+  while their notes kept arriving. It now comes down at the same rate (one
+  millisecond every two seconds) whether or not they are still playing, so a
+  quiet peer no longer freezes their own inflated delay in place. See
+  `docs/CLOCK.md`.
+
+- A peer whose clock jumped - a laptop waking from sleep, a host restarting -
+  could cost everyone else up to 200ms of extra playout delay on that peer for
+  several minutes, or for as long as they stayed quiet afterwards. The delay
+  each peer is given is sized from how long their notes have been taking to
+  arrive, and those measurements are taken against the clock offset the jump
+  invalidates. They are now discarded along with the notes already queued, so
+  the delay is re-learned from what the link is actually doing. See
+  `docs/CLOCK.md`.
+
+- A player who started playing the moment they joined could cost everyone
+  else up to 200ms of extra playout delay on that player for the next several
+  minutes - heard by the rest of the room rather than by them, and by nobody
+  as anything they could fix. Their first notes cross before the clocks have
+  exchanged a single round trip, so how long those notes took to arrive comes
+  out wrong by the whole difference between the two machines, and the delay
+  each peer is given is sized from that measurement. It is now discarded the
+  first time that player's clock locks, on the same mechanism a clock jump
+  already used. See `docs/CLOCK.md`.
+
+- A player who rejoined a session could have notes played for them that they
+  never played - the previous occupant's, left queued when they left. Notes
+  already received but not yet played were matched to a player by their link
+  id, and a rejoin can be handed the same id back, so the leftovers were
+  taken for the new arrival's. Each queued note now records which occupancy
+  of the slot sent it, and the ones that outlived their sender are discarded.
+
+- A peer who left and rejoined quickly enough could leave their instrument
+  ringing with no way to stop it. Departures were noticed by comparing each
+  slot's occupant against the previous audio block's, so a peer who left and
+  returned to the same slot inside one block looked like they had never gone
+  - skipping the note-offs, the queue flush and the scheduler release they
+  were owed. Slots now carry an occupancy counter alongside the id, which
+  changes even when the id does not.
+
+- A `--headless` run whose host quit reported that the join handshake never
+  completed, sending anyone reading the output after a join bug that was not
+  there. The session layer had no way to say "the host left after we joined"
+  - the window worked around it by remembering that it had once been joined,
+  and the headless path, having no such workaround, guessed wrong. Both now
+  read one value from the session layer. The window's wording is unchanged.
+
+- A player rejoining was penalised by whoever left before them. The
+  scheduler released none of a departed peer's per-peer state, and link ids
+  are recycled on reconnect, so the next occupant of an id played against
+  the previous one's learned playout target - inheriting a bad link's ~40ms
+  delay for the ~40 seconds it takes to decay, or a fast one's small target,
+  which late-drops a genuinely slower player's opening notes. The stale
+  `state_rev` came with it, either skipping the hold that stops a note
+  sounding under the wrong parameters or holding every event for the full
+  100ms. Same shape as the dedupe bug below and reachable the same way, on
+  the second connection to touch any slot.
+- The second peer to occupy a transport link lost its opening notes. Dedupe
+  state was never released when a link went down, and link ids are recycled
+  on reconnect, so a joiner numbering its `event_seq` from 0 had those
+  events discarded as repeats of the previous occupant's. Reachable on the
+  second connection to touch any slot, so ordinary join/leave churn in a
+  2-6 friend session hit it. See `docs/PROTOCOL.md`'s dedupe section for
+  the lifetime guarantee this now upholds.
+- A refused peer was never told *why*: the host's `Leave` naming the cause
+  was queued and then destroyed by the disconnect on the next line, so a
+  protocol-version mismatch arrived as "the host did not say why". A
+  disconnect now sends what is already queued before tearing the link
+  down. Only visible over a real socket - the simulated transport used by
+  most tests delivered the packet.
+- An accepted peer was never told the `peer_id` the host had assigned it,
+  so it went on sending `peer_id` 0 and the host dropped every control
+  packet it sent. Note traffic rides a different channel and was
+  unaffected, which is why a session looked and sounded correct while
+  this was true.
+
 ## [0.3] - 2026-08-16
 
 ### Added

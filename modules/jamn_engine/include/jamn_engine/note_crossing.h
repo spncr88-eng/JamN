@@ -55,6 +55,12 @@ public:
     // names its own peer cannot be misattributed when that happens.
     struct RemoteNote {
         jamn::net::PeerId peer = 0;
+        // Which occupancy of the slot published this, because `peer` alone
+        // cannot say: a link that leaves and rejoins one slot presents the
+        // same id, so its predecessor's undrained tail reads as its own.
+        // Sits here rather than at the end because offsets 2-7 were padding,
+        // which is the whole reason the field costs nothing.
+        std::uint32_t occupancyGen = 0;
         // The *sender's* clock, unconverted. Turning it into a local time
         // needs this peer's published offset, and every timestamp
         // conversion belongs to the audio thread (docs/CLOCK.md).
@@ -94,5 +100,11 @@ private:
 
 static_assert(std::is_trivially_copyable_v<NoteCrossing::RemoteNote>,
               "RemoteNote crosses an SpscRing by copy and is popped on the audio thread - it must own no memory");
+
+// Pins the claim that occupancyGen was free. It fits the padding after
+// `peer`, so reordering the fields would grow every queued note in every
+// lane rather than merely reading differently.
+static_assert(sizeof(NoteCrossing::RemoteNote) == 40,
+              "RemoteNote grew - occupancyGen no longer fits the padding after peer");
 
 }  // namespace jamn::engine

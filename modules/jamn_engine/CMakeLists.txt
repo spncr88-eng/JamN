@@ -40,6 +40,8 @@ if(BUILD_TESTING)
         tests/net_thread_tests.cpp
         tests/six_node_acceptance_tests.cpp
         tests/clock_accuracy_sim_tests.cpp
+        tests/prelock_queue_sim_tests.cpp
+        tests/diagnostics_tests.cpp
     )
     target_link_libraries(jamn_engine_tests PRIVATE jamn_engine jamn_core_rt_alloc_guard Catch2::Catch2WithMain)
     catch_discover_tests(jamn_engine_tests PROPERTIES LABELS "fast")

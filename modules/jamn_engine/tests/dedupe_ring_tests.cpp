@@ -64,3 +64,22 @@ TEST_CASE("DedupeRing rejects a duplicate far older than the ring can trust, via
     // ring slot currently holds.
     REQUIRE(ring.IsDuplicate(1, 100));
 }
+
+TEST_CASE("DedupeRing frees a released link's ring, so churn past kMaxPeers never aliases",
+          "[engine][dedupe_ring][fast]") {
+    DedupeRing ring;
+
+    // Twelve links joining and leaving one at a time - more than the eight
+    // rings that exist, which is only survivable because each Reset returns
+    // one. Every link starts at seq 0, as a fresh peer does.
+    for (std::uint16_t peer = 1; peer <= 12; ++peer) {
+        REQUIRE_FALSE(ring.IsDuplicate(peer, 0));
+        REQUIRE(ring.IsDuplicate(peer, 0));
+        ring.Reset(peer);
+    }
+
+    // The nub of it: a *recycled* id, one already used and released above,
+    // must not find the previous occupant's ring waiting for it.
+    REQUIRE_FALSE(ring.IsDuplicate(1, 0));
+    REQUIRE(ring.ringsExhausted() == 0);
+}

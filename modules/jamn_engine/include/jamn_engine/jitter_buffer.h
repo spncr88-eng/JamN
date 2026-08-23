@@ -43,6 +43,23 @@ public:
     void SetMinTargetUs(std::int64_t minTargetUs) { minTargetUs_ = minTargetUs; }
     std::int64_t MinTargetUs() const { return minTargetUs_; }
 
+    // Throws away everything measured - the histogram, the target standing on
+    // it, any owed grace, and the shrink clock - and leaves the estimate to
+    // restart from the floor. The caller is EventScheduler::ResetTransitHistory,
+    // whose header carries why a ClockSync re-lock invalidates measurements
+    // rather than merely disturbing them, and why restarting beats decaying.
+    //
+    // **minTargetUs_ is deliberately kept, and must stay kept.** It is
+    // configuration handed down by the scheduler, not a measurement, and
+    // rewriting this as `*this = JitterBuffer{}` would drop it to zero and
+    // resurrect the one-lost-note-per-session bug the floor exists to prevent
+    // (see SetMinTargetUs above). A unit case pins that.
+    //
+    // Owed grace goes with the samples that earned it: it exists to stop a
+    // shrink undoing a late event's jump, and a target that no longer stands
+    // on that event has nothing to protect.
+    void Reset();
+
     // Feeds one observed transit time (arrival time minus send time,
     // microseconds) into the P99 histogram.
     void RecordTransit(std::int64_t transitUs, std::int64_t nowUs) { histogram_.Record(transitUs, nowUs); }
@@ -63,7 +80,48 @@ public:
     // interval of that grace instead of shrinking.
     std::int64_t PlayoutTargetUs(std::int64_t nowUs);
 
+    // Shrink-only: advances the same shrink clock PlayoutTargetUs uses,
+    // without growing the target and without being driven by an arriving
+    // event. This is what lets a quiet peer's target come down at all -
+    // PlayoutTargetUs is otherwise only called from EventScheduler's
+    // per-event path, so a peer who stops playing held its target
+    // indefinitely (docs/CLOCK.md).
+    //
+    // Sharing lastEvalUs_ with PlayoutTargetUs, rather than keeping a
+    // second clock, is what bounds this: whichever of the two calls
+    // reaches the gate first each interval is the one that fires, so no
+    // matter how many callers exist, at most one shrink step - or one
+    // unit of owed grace - is consumed per kShrinkIntervalUs. A second,
+    // independent clock would let two callers each burn grace on their
+    // own cadence, which is the accounting the TODO entry that led to
+    // this method warned against.
+    //
+    // Deliberately cannot grow targetUs_: growth stays the sole property
+    // of ReportLateEvent and of PlayoutTargetUs's own compute-and-grow
+    // step, so an active peer's target is unaffected by this being called
+    // alongside it. The interval gate is checked before
+    // ComputeClampedTargetUs is, so a caller invoking this once per audio
+    // block pays two integer compares on every call that does not fire,
+    // not a Histogram64::Percentile sweep.
+    void AdvanceShrinkClock(std::int64_t nowUs);
+
     std::int64_t LateEventGraceOwed() const { return lateEventGraceOwed_; }
+
+    // --- Read-only, for a diagnostics snapshot. Neither of these is a
+    // duplicate of PlayoutTargetUs, and neither may be folded into it. ---
+
+    // The target as PlayoutTargetUs last left it, observed rather than
+    // evaluated. PlayoutTargetUs is not a getter: it grows targetUs_,
+    // advances lastEvalUs_ and consumes one interval of a late event's owed
+    // grace, so a reader polling it at its own cadence would drive the
+    // shrink schedule instead of watching it.
+    std::int64_t CurrentTargetUs() const { return targetUs_; }
+
+    // The P99 transit this buffer is sizing itself against, over the same
+    // 5-second window. Const and allocation-free, so the audio thread can
+    // read it out for a snapshot - which is what keeps Histogram64 touched
+    // only by its own writer, and so out of docs/RT_RULES.md's ADR gate.
+    std::int64_t P99TransitUs(std::int64_t nowUs) const { return histogram_.P99(nowUs); }
 
 private:
     std::int64_t ComputeClampedTargetUs(std::int64_t nowUs) const;

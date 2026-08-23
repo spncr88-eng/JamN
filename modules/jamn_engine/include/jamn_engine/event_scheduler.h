@@ -25,11 +25,45 @@ public:
     static constexpr std::int64_t kLateDropThresholdUs = 5000;
     static constexpr std::int64_t kStateRevHoldUs = 100'000;
 
+    // How far ahead of `now` a deadline may legitimately land. Past this the
+    // offset it was computed through is not trustworthy, and ResolveAndPush
+    // schedules the event at `now` instead of at a deadline that will never
+    // arrive - see its own comment for the case that costs.
+    //
+    // One second, and the value is derived from two bounds rather than picked.
+    // Under LiveResolver, deadline - now is
+    // `playoutDelay - transit + (offsetTrue - offsetPublished)`: playoutDelay
+    // is capped at JitterBuffer::kMaxPlayoutUs (200ms), transit is
+    // non-negative, and a locked offset cannot be wrong by more than
+    // ClockSync::kReLockThresholdUs (250ms) without a re-lock firing. So the
+    // worst legitimate value is about 450ms and this carries better than
+    // twice that. The second bound is what rules out a larger one: at a
+    // player's ~100 events/s, a full horizon's worth of legitimately queued
+    // entries is 100 against kMaxScheduledEvents, and two seconds would put
+    // one peer alone within reach of filling the heap.
+    //
+    // **A musical resolver must revisit this.** A bar boundary can be
+    // legitimately seconds out, and both bounds above are LiveResolver's.
+    // MusicalResolver reports itself unimplemented and SetResolver refuses to
+    // install it, so today the constant is provably safe rather than merely
+    // untested.
+    static constexpr std::int64_t kMaxScheduleHorizonUs = 1'000'000;
+
     // Reserved peer_id for locally-originated input (this device's own
     // keyboard/mouse input) - never a real value a remote peer negotiates,
     // and used only to tag Delivery entries so a caller can tell local
     // input apart from a remote one after it comes out of PopReady.
-    static constexpr jamn::net::PeerId kLocalPeerId = 0xFFFF;
+    //
+    // Distinct from PeerRuntime::kNoPeer (0xFFFF) - the two shared that
+    // value until 2026-08-17, on the reasoning that neither is ever a real
+    // link. The reasoning was correct and the collision still cost three
+    // separate explicit guards anyway (a peer-to-slot reverse scan, panic's
+    // all-notes-off ordering, a dispatch order in jamn_app), each one only
+    // as safe as remembering the other value meant the same thing. A fourth
+    // comparison that forgot to would have failed silently: a local note
+    // matching an empty slot and landing on whatever instrument sits there,
+    // audible to that strip's mute and solo.
+    static constexpr jamn::net::PeerId kLocalPeerId = 0xFFFE;
 
     struct Delivery {
         jamn::net::PeerId peer = 0;
@@ -56,10 +90,11 @@ public:
     bool ScheduleLocalEvent(const jamn::proto::NoteEvent& event, std::int64_t nowUs);
 
     // Applies the resolver + per-peer jitter-buffer deadline computation,
-    // the late-event drop policy, and the state_rev hold. Returns false
-    // only when the event was dropped outright (late and not a protected
-    // kind) - note-offs and all-notes-off are never dropped, in any mode,
-    // under any lateness.
+    // the late-event drop policy, the beyond-horizon clamp, and the
+    // state_rev hold. Returns false only when the event was dropped
+    // outright (late and not a protected kind) - note-offs and
+    // all-notes-off are never dropped, in any mode, under any lateness, and
+    // a clamped event is accepted rather than dropped, so it returns true.
     bool ScheduleRemoteEvent(jamn::net::PeerId peer, const jamn::proto::NoteEvent& event,
                               std::int64_t eventSessionTimeUs, std::int64_t nowUs);
 
@@ -91,10 +126,85 @@ public:
     // sounding is the caller's, exactly as it is for FlushPeer.
     std::size_t FlushAll();
 
+    // The other half of a departure, and the one FlushPeer deliberately does
+    // not do: that discards what the peer had queued, this returns the slot
+    // itself - jitter buffer, local_rev and all.
+    //
+    // A caller that flushes but never releases leaves the next occupant of a
+    // recycled transport link id playing against the departed peer's playout
+    // target. Link ids *are* recycled: ENet derives one from the peer's slot
+    // index in the host's array and re-claims the slot on reconnect, so this
+    // is the ordinary second connection to touch any slot, not a ninth peer.
+    //
+    // Not folded into FlushPeer, which is also called on a ClockSync re-lock.
+    // A re-lock does need that peer's transit history discarded, which is
+    // ResetTransitHistory below - but not its slot: local_rev is protocol
+    // state that survives a clock discontinuity, lateDrops is a session-long
+    // tally, and the block-period floor would have to be re-applied on the way
+    // back in. Releasing on a re-lock would clear three things to fix a fourth.
+    //
+    // The sentence that used to sit here said the transit history was still
+    // the peer's own across a re-lock. It is not, and that was a real bug: the
+    // history was measured against the offset the re-lock just moved.
+    void ReleasePeer(jamn::net::PeerId peer);
+
+    // Discards one peer's measured transit history and the playout target
+    // standing on it, keeping everything else about the slot. A no-op for a
+    // peer that holds none, which is the ordinary case for a link that is up
+    // but has sent nothing.
+    //
+    // A ClockSync re-lock is what costs this, and the reason is a composition
+    // across two files rather than a line: audio_runtime.cpp forms
+    // `localUs = remoteSessionTimeUs - offsetUs`, and ResolveAndPush below
+    // then records `transit = nowUs - localUs`. So every recorded sample is
+    // `trueTransit + (offsetPublished - offsetTrue)`, and an offset that moves
+    // makes each one wrong by the delta - not noisy, wrong.
+    //
+    // **Restarting from the floor, rather than decaying from the wrong value,
+    // and that is a structural answer rather than a preference.** The audio
+    // thread sees a re-lock as a generation bump, not as a number, so decaying
+    // by the right amount would mean publishing an unbounded correction across
+    // the thread boundary that the reader cannot check. And it would not work
+    // even then: Histogram64 bins into log-spaced buckets with no per-sample
+    // provenance, so a shift correcting the poisoned samples corrupts the
+    // honest ones by the same amount. Growth is instant, so a genuinely slow
+    // link re-earns its target on the first late event; the floor's whole cost
+    // is the notes until then, and ProtectedFromDrop keeps note-offs out of
+    // that set.
+    void ResetTransitHistory(jamn::net::PeerId peer);
+
     std::size_t ScheduledCount() const { return heapSize_; }
     std::size_t HeldCount() const { return heldCount_; }
 
+    // **Allocates a slot as a side effect** for a peer that holds none, so it
+    // must not be called speculatively - a loop over every slot index reading
+    // out diagnostics would claim all kMaxPeers of them on ids that never
+    // existed, and nothing would release them. Use JitterBufferIfPresent for
+    // a read-only look.
     JitterBuffer& JitterBufferFor(jamn::net::PeerId peer) { return PeerSlot(peer).jitterBuffer; }
+
+    // Lookup only - null when that peer holds no slot, and allocation-free
+    // either way.
+    const JitterBuffer* JitterBufferIfPresent(jamn::net::PeerId peer) const;
+
+    // How many events the late-drop policy has cost this peer. Zero for a
+    // peer holding no slot, which is the same answer as a peer that has lost
+    // nothing - callers pair this with JitterBufferIfPresent and read it only
+    // for a slot that came back non-null, so the two never need telling
+    // apart. Lookup only, like the above.
+    std::uint64_t LateDropsFor(jamn::net::PeerId peer) const;
+
+    // How many of this peer's events landed beyond kMaxScheduleHorizonUs and
+    // were scheduled at `now` instead. Not a drop count: every one of these
+    // sounded. A session where it stays at zero is one where every offset this
+    // peer published was usable; one where it climbs is one where the clock
+    // never came up. Same lookup-only contract as LateDropsFor.
+    std::uint64_t HorizonClampsFor(jamn::net::PeerId peer) const;
+
+    // Should never move. Counts the times a peer needed a slot and none was
+    // free, which cannot happen while callers release departed peers and no
+    // more than kMaxPeers hold slots at once.
+    std::uint64_t peersExhausted() const { return peersExhausted_; }
 
     // The audio block period, pushed down to every peer's jitter buffer as
     // a floor under its playout target - see JitterBuffer::SetMinTargetUs
@@ -102,6 +212,16 @@ public:
     // already known and to any that appear later, so it does not matter
     // whether this is called before or after a peer joins.
     void SetBlockPeriodUs(std::int64_t blockPeriodUs);
+
+    // Advances every in-use peer's jitter-buffer shrink clock. Meant to be
+    // called once per audio block, from AudioRuntime::Service, which is what
+    // lets a quiet peer's playout target come down at all - see
+    // JitterBuffer::AdvanceShrinkClock. Walks peers_ directly rather than
+    // going through PeerSlot, so a peer with no slot costs one bool check
+    // and never gets allocated one - the same hazard JitterBufferFor's own
+    // comment and PublishDiagnostics's use of JitterBufferIfPresent already
+    // guard against.
+    void AdvanceShrinkClocks(std::int64_t nowUs);
 
 private:
     struct HeapEntry {
@@ -125,6 +245,16 @@ private:
         jamn::net::PeerId peer = 0;
         JitterBuffer jitterBuffer;
         std::uint16_t localRev = 0;
+        // Events this peer lost to the late-drop policy. Counts the drop
+        // itself, not the lateness: a note-off arriving just as late is
+        // protected and gets scheduled, so counting where ReportLateEvent
+        // fires would report drops that never happened.
+        std::uint64_t lateDrops = 0;
+        // Events scheduled at `now` because their deadline was beyond
+        // kMaxScheduleHorizonUs. Alongside lateDrops rather than folded into
+        // it: that counts events this peer lost, and this counts events it
+        // kept but could not place.
+        std::uint64_t horizonClamps = 0;
         bool inUse = false;
     };
 
@@ -135,9 +265,11 @@ private:
 
     PeerState& PeerSlot(jamn::net::PeerId peer);
 
-    // Computes the deadline/lateness policy and either pushes the event
-    // onto the heap or drops it - the common path both ScheduleRemoteEvent
-    // and a released held event go through.
+    // Computes the deadline/lateness policy and either pushes the event onto
+    // the heap or drops it. Not a released held event's path: those go
+    // straight to PushHeap from ReleaseDueHeldEvents, deliberately skipping
+    // this and the RecordTransit call inside it - see that method's own
+    // comment for why.
     bool ResolveAndPush(jamn::net::PeerId peer, const jamn::proto::NoteEvent& event, std::int64_t eventSessionTimeUs,
                          std::int64_t nowUs);
 
@@ -170,7 +302,7 @@ private:
     std::size_t heldCount_ = 0;
 
     std::array<PeerState, kMaxPeers> peers_{};
-    std::size_t peerCount_ = 0;
+    std::uint64_t peersExhausted_ = 0;
     std::int64_t blockPeriodUs_ = 0;
 };
 

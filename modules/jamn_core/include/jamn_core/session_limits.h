@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace jamn::core {
 
@@ -20,5 +21,23 @@ namespace jamn::core {
 // spare slots absorb a peer that is still handshaking or still leaving
 // while six are already playing.
 inline constexpr std::size_t kMaxPeers = 8;
+
+// The protocol peer_id the host always has, and never assigns to a client.
+// Here for the same reason kMaxPeers is: jamn_session assigns it, jamn_app
+// stamps it on the host's own packets, and jamn_core is the only module
+// both already depend on.
+//
+// 1, not 0: 0 is PacketHeader's "unassigned" default, is rejected outright
+// by SessionClient::AddPeer, and is the fallback subject of a Leave for an
+// entry with no identity - so taking it would make that Leave read as "the
+// host left". Not 0xFFFF either: that is numerically PeerRuntime::kNoPeer,
+// a different number space but the same two-sentinels-one-value shape that
+// caused a real bug here before.
+//
+// The carve-out is correctness, not tidiness: a joined link may only speak
+// as the peer_id it was assigned (SessionHost::HandleControlPacket), so if
+// NextPeerId could ever hand a client this value, that client could speak
+// as the host.
+inline constexpr std::uint16_t kHostPeerId = 1;
 
 }  // namespace jamn::core

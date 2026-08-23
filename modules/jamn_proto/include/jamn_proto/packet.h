@@ -28,14 +28,21 @@ bool DecodePacket(jamn::core::ByteReader& reader, PacketHeader& outHeader, Visit
     return ForEachTlv(body, std::forward<Visitor>(visit));
 }
 
-// As DecodePacket, but a datagram from a peer_id isPeerKnown rejects is
-// dropped immediately after the header decodes - before the body is even
-// sliced off, let alone before ForEachTlv looks at a single TLV. This is
-// the structural form of "a datagram from an unrecognised peer_id is
-// dropped before any TLV parsing begins": the visitor is provably
-// unreachable for an unknown peer, not merely untested for one, the same
-// pattern EventScheduler's resolver seam (Wave 4) will later use for
-// "unimplemented cannot mean runs anyway".
+// As DecodePacket, but a packet isPeerKnown rejects is dropped immediately
+// after the header decodes - before the body is even sliced off, let alone
+// before ForEachTlv looks at a single TLV. The visitor is therefore
+// provably unreachable for a rejected packet, not merely untested for one,
+// the same pattern EventScheduler's resolver seam (Wave 4) will later use
+// for "unimplemented cannot mean runs anyway".
+//
+// isPeerKnown is the caller's whole admission policy, not an id lookup, and
+// the parameter name undersells it: SessionHost::HandleControlPacket, the
+// reference caller, rejects a wrong magic and a link with no roster state
+// as well, and its peer_id clause is "a *joined* link may only speak as the
+// id it was assigned" rather than "is this id known" - a handshaking link
+// has not been assigned one, so a flat known-id test would refuse every
+// Join. See docs/PROTOCOL.md's "Join authentication". Nothing about this is
+// the realtime path, which never reads peer_id at all.
 template <typename PeerKnownPredicate, typename Visitor>
 bool DecodePacketAuthenticated(jamn::core::ByteReader& reader, PacketHeader& outHeader,
                                 PeerKnownPredicate&& isPeerKnown, Visitor&& visit) {

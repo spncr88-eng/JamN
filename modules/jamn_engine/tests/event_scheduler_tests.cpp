@@ -9,6 +9,7 @@ using jamn::core::RealtimeScope;
 using jamn::core::SetRealtimeViolationHandler;
 using jamn::engine::EventScheduler;
 using jamn::engine::IDeadlineResolver;
+using jamn::engine::JitterBuffer;
 using jamn::engine::LiveResolver;
 using jamn::engine::MusicalResolver;
 using jamn::net::PeerId;
@@ -251,4 +252,297 @@ TEST_CASE("FlushAll discards every queued and held event, for every peer",
     // Still usable afterwards - panic is not a teardown.
     REQUIRE(scheduler.ScheduleLocalEvent(MakeEvent(NoteEventKind::kNoteOn), 2000));
     REQUIRE(scheduler.PopReady(2000, delivery));
+}
+
+TEST_CASE("EventScheduler returns a departed peer's slot, so a recycled link id starts clean",
+          "[engine][event_scheduler][fast]") {
+    // FlushPeer discards a peer's queue and deliberately stops there, which
+    // leaves its learned transit statistics and local_rev behind. Transport
+    // link ids are recycled on reconnect, so without this the next occupant
+    // of an id inherits both.
+    constexpr std::int64_t kBlockPeriodUs = 2666;
+    EventScheduler scheduler;
+    const PeerId peer = 1;
+    scheduler.SetBlockPeriodUs(kBlockPeriodUs);
+
+    // One 40ms-late event grows the target well past the floor. Only the
+    // first is late: the target it grows to then covers the same transit, so
+    // a second event at these timings arrives early and is simply scheduled.
+    REQUIRE_FALSE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn), 0, 40'000));
+    // A local_rev of 7 means anything below it is scheduled outright rather
+    // than held, which is what the behavioural check at the end inverts.
+    scheduler.SetLocalRev(peer, 7);
+    REQUIRE(scheduler.JitterBufferFor(peer).PlayoutTargetUs(40'000) > 30'000);
+
+    {
+        // The cheapest possible proof the release allocates nothing on the
+        // audio thread, which is where it runs. The guard is armed in this
+        // binary - the case above proves that separately.
+        RealtimeScope scope;
+        scheduler.ReleasePeer(peer);
+    }
+
+    REQUIRE(scheduler.JitterBufferIfPresent(peer) == nullptr);
+    // The floor is re-applied when the id next claims a slot. A released
+    // PeerState zeroes minTargetUs_, and jitter_buffer.h documents that a
+    // missing floor drops the first remote note of a session - so a release
+    // that skipped this would trade one bug for another.
+    REQUIRE(scheduler.JitterBufferFor(peer).MinTargetUs() == kBlockPeriodUs);
+
+    // local_rev went with it, asserted behaviourally rather than by a
+    // getter: at the old local_rev of 7 this event would have been scheduled
+    // outright, and from a cleared 0 it is held instead.
+    REQUIRE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn, /*stateRev=*/1), 0, 0));
+    REQUIRE(scheduler.HeldCount() == 1);
+    REQUIRE(scheduler.ScheduledCount() == 0);
+    REQUIRE(scheduler.peersExhausted() == 0);
+}
+
+TEST_CASE("EventScheduler resets a re-locked peer's transit history without releasing its slot",
+          "[engine][event_scheduler][fast]") {
+    // The deliberate mirror of the release case above. A ClockSync re-lock
+    // invalidates what a peer's transit samples measured, because the offset
+    // they were taken against has moved - but the peer has not left, so
+    // local_rev, its late-drop tally and its slot all stay.
+    constexpr std::int64_t kBlockPeriodUs = 2666;
+    EventScheduler scheduler;
+    const PeerId peer = 1;
+    scheduler.SetBlockPeriodUs(kBlockPeriodUs);
+
+    REQUIRE_FALSE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn), 0, 40'000));
+    scheduler.SetLocalRev(peer, 7);
+    REQUIRE(scheduler.JitterBufferFor(peer).PlayoutTargetUs(40'000) > 30'000);
+    REQUIRE(scheduler.LateDropsFor(peer) == 1);
+
+    {
+        // Same proof as the release case: this runs on the audio thread, from
+        // the re-lock branch, and allocates nothing.
+        RealtimeScope scope;
+        scheduler.ResetTransitHistory(peer);
+    }
+
+    // Reset, not release - the slot is still the peer's, which is what the
+    // release case asserts the opposite of.
+    REQUIRE(scheduler.JitterBufferIfPresent(peer) != nullptr);
+    REQUIRE(scheduler.JitterBufferIfPresent(peer)->MinTargetUs() == kBlockPeriodUs);
+    REQUIRE(scheduler.JitterBufferFor(peer).PlayoutTargetUs(40'000) < 5'000);
+    // A session-long tally, not a measurement of the moved clock.
+    REQUIRE(scheduler.LateDropsFor(peer) == 1);
+
+    // local_rev survived, asserted behaviourally and inverting the release
+    // case: at the still-standing local_rev of 7 this event is scheduled
+    // outright, where a cleared 0 would have held it. This is what fails if
+    // anyone later "simplifies" the reset into a ReleasePeer call.
+    REQUIRE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn, /*stateRev=*/1), 0, 0));
+    REQUIRE(scheduler.ScheduledCount() == 1);
+    REQUIRE(scheduler.HeldCount() == 0);
+}
+
+TEST_CASE("EventScheduler's transit-history reset claims no slot for a peer that holds none",
+          "[engine][event_scheduler][fast]") {
+    // The re-lock branch calls this for whichever peer holds the slot, and a
+    // link that is up but has never sent a note holds no scheduler slot. A
+    // reset that allocated one would claim all kMaxPeers of them on ids that
+    // never existed, which is the hazard JitterBufferFor's own comment warns
+    // about.
+    EventScheduler scheduler;
+    scheduler.ResetTransitHistory(1);
+    REQUIRE(scheduler.JitterBufferIfPresent(1) == nullptr);
+    REQUIRE(scheduler.peersExhausted() == 0);
+}
+
+TEST_CASE("EventScheduler's shrink-clock advance shrinks a quiet peer's target and claims no slot for one that "
+          "holds none",
+          "[engine][event_scheduler][fast]") {
+    // AudioRuntime::Service calls this once per block, unconditionally over
+    // every slot - so the no-allocation half is exactly as load-bearing as
+    // it is for ResetTransitHistory above: a link that is up but has sent
+    // nothing must not claim a slot just because a maintenance pass swept
+    // past it.
+    constexpr std::int64_t kBlockPeriodUs = 2666;
+    EventScheduler scheduler;
+    const PeerId peer = 1;
+    scheduler.SetBlockPeriodUs(kBlockPeriodUs);
+
+    REQUIRE_FALSE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn), 0, 40'000));
+    const std::int64_t grown = scheduler.JitterBufferFor(peer).PlayoutTargetUs(40'000);
+    REQUIRE(grown > 30'000);
+
+    // No further events for this peer - it has gone quiet. Advancing the
+    // shrink clock is the only thing touching it from here. The first
+    // interval burns the late event's owed grace, same as a direct
+    // PlayoutTargetUs caller would - see JitterBuffer's own "does not
+    // shrink while grace is owed" case - and the computed target does not
+    // move again until the one recorded sample ages out of the 5-second
+    // histogram window, so this advances well past both before checking.
+    std::int64_t nowUs = 40'000;
+    for (int interval = 0; interval < 5; ++interval) {
+        nowUs += JitterBuffer::kShrinkIntervalUs;
+        scheduler.AdvanceShrinkClocks(nowUs);
+    }
+    const std::int64_t afterShrink = scheduler.JitterBufferIfPresent(peer)->CurrentTargetUs();
+    REQUIRE(afterShrink < grown);
+
+    // A peer that never sent anything must not gain a slot from this sweep.
+    REQUIRE(scheduler.JitterBufferIfPresent(2) == nullptr);
+    REQUIRE(scheduler.peersExhausted() == 0);
+}
+
+// The two cases carrying "prelock" below are the unit half of one selector
+// spanning this file and prelock_queue_sim_tests.cpp:
+//
+//     ctest --preset core-only -R 'prelock'
+//
+// They cover kMaxScheduleHorizonUs, the fix planned in
+// maintainer/PRELOCK_QUEUE_FIX_PLAN.md. The capacity case immediately below
+// carries no such tag on purpose: what a full heap costs is a property of the
+// heap, not of the pre-lock path that used to be the only way to fill it.
+TEST_CASE("EventScheduler refuses every later push once its heap is full, the local player's own notes included",
+          "[engine][event_scheduler][fast]") {
+    // The refusal branch, which had no coverage anywhere in the repo before
+    // the pre-lock measurement went looking for it - kMaxScheduledEvents
+    // appeared exactly once, at its own declaration, and the largest scheduled
+    // count in any other case is 3.
+    //
+    // Built from ordinary near-term entries rather than far-future ones - each
+    // lands one playout target ahead of now, a few milliseconds. Before
+    // kMaxScheduleHorizonUs the natural way to fill this heap was 256 pre-lock
+    // notes from a peer whose clock was ahead, which no longer reaches the
+    // same place, and pinning capacity on that route would have made this case
+    // a hostage to the fix rather than a statement about the heap.
+    constexpr std::int64_t kNowUs = 1'000'000;
+    EventScheduler scheduler;
+    const PeerId peer = 1;
+
+    for (std::size_t index = 0; index < EventScheduler::kMaxScheduledEvents; ++index) {
+        REQUIRE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn), kNowUs, kNowUs));
+    }
+    REQUIRE(scheduler.ScheduledCount() == EventScheduler::kMaxScheduledEvents);
+    // Not the held path, asserted rather than assumed: MakeEvent's state_rev
+    // defaults to 0 and a fresh peer's local_rev is 0, so nothing above was
+    // held. A regression that redirected these into held_ would leave this
+    // case filling a 32-entry list while still claiming to test a 256-entry
+    // one.
+    REQUIRE(scheduler.HeldCount() == 0);
+    // Nor the horizon path: these are due, not clamped. Without this the case
+    // could not tell "the heap filled" from "the horizon caught every one".
+    REQUIRE(scheduler.HorizonClampsFor(peer) == 0);
+
+    REQUIRE_FALSE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn), kNowUs, kNowUs));
+    // **The finding, not a corollary.** A full heap costs the player their own
+    // notes: ScheduleLocalEvent takes no deadline decision and can only ever
+    // be refused for a full heap.
+    REQUIRE_FALSE(scheduler.ScheduleLocalEvent(MakeEvent(NoteEventKind::kNoteOn), kNowUs));
+
+    {
+        // Runs on the audio thread, so the same allocation proof the release
+        // and reset cases take.
+        RealtimeScope scope;
+        REQUIRE(scheduler.FlushPeer(peer) == EventScheduler::kMaxScheduledEvents);
+    }
+    REQUIRE(scheduler.ScheduledCount() == 0);
+    REQUIRE(scheduler.ScheduleLocalEvent(MakeEvent(NoteEventKind::kNoteOn), kNowUs));
+    EventScheduler::Delivery delivery;
+    REQUIRE(scheduler.PopReady(kNowUs, delivery));
+}
+
+TEST_CASE("EventScheduler plays a prelock far-future event at now, and leaves a deadline inside the horizon alone",
+          "[engine][event_scheduler][prelock][fast]") {
+    // Before a peer's first clock pong folds, its published offset is 0, so
+    // AudioRuntime converts a note from a sender whose clock is *ahead* into a
+    // local time far in the future. Reproduced here without a clock at all: an
+    // eventSessionTimeUs an hour past nowUs is exactly what that conversion
+    // produces, and it keeps the case a scheduler unit rather than a session
+    // sim.
+    constexpr std::int64_t kNowUs = 1'000'000;
+    constexpr std::int64_t kFarFutureUs = 3'600'000'000;
+    EventScheduler scheduler;
+    const PeerId peer = 1;
+
+    EventScheduler::Delivery delivery;
+    {
+        RealtimeScope scope;
+        REQUIRE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn), kNowUs + kFarFutureUs, kNowUs));
+    }
+    // Accepted, not dropped, and counted as clamped rather than as a late
+    // drop - the two are different things and share no counter.
+    REQUIRE(scheduler.HorizonClampsFor(peer) == 1);
+    REQUIRE(scheduler.LateDropsFor(peer) == 0);
+    REQUIRE(scheduler.HeldCount() == 0);
+    // **The fix, in one line: it sounds, in this very block.** Before the
+    // horizon this same push waited an hour, which is to say never.
+    REQUIRE(scheduler.PopReady(kNowUs, delivery));
+    REQUIRE(delivery.peer == peer);
+    REQUIRE(scheduler.ScheduledCount() == 0);
+
+    // And the other half, without which this case cannot tell a horizon from a
+    // blanket schedule-at-now: a deadline comfortably inside the horizon is
+    // untouched and still waits for its own time. 500ms is above the 200ms
+    // playout cap and well under the 1s bound, so it can only be legitimate.
+    constexpr std::int64_t kInsideHorizonUs = 500'000;
+    REQUIRE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn), kNowUs + kInsideHorizonUs, kNowUs));
+    REQUIRE(scheduler.HorizonClampsFor(peer) == 1);
+    REQUIRE_FALSE(scheduler.PopReady(kNowUs, delivery));
+    // Past the event's own time *plus* a playout target, since the deadline is
+    // the sum of the two - popping at exactly kInsideHorizonUs would miss it
+    // by the few milliseconds the jitter buffer adds.
+    REQUIRE(scheduler.PopReady(kNowUs + kInsideHorizonUs + JitterBuffer::kMaxPlayoutUs, delivery));
+}
+
+TEST_CASE("EventScheduler drains a whole prelock burst rather than letting it occupy the heap for the session",
+          "[engine][event_scheduler][prelock][fast]") {
+    // The capacity half, and the one that says why the horizon is the fix
+    // rather than a tidy-up. A pre-lock burst can still fill the heap - 256
+    // events is 256 events, whatever deadline they carry - but now every one
+    // of them is *due*, so one PopReady sweep returns the capacity. Before,
+    // the same 256 entries sat an hour out and nothing but a departure or a
+    // panic ever took them back: the peer, and the local player sharing the
+    // heap with it, were finished for the session.
+    constexpr std::int64_t kNowUs = 1'000'000;
+    constexpr std::int64_t kFarFutureUs = 3'600'000'000;
+    EventScheduler scheduler;
+    const PeerId peer = 1;
+
+    for (std::size_t index = 0; index < EventScheduler::kMaxScheduledEvents; ++index) {
+        REQUIRE(scheduler.ScheduleRemoteEvent(peer, MakeEvent(NoteEventKind::kNoteOn), kNowUs + kFarFutureUs, kNowUs));
+    }
+    REQUIRE(scheduler.ScheduledCount() == EventScheduler::kMaxScheduledEvents);
+    REQUIRE(scheduler.HorizonClampsFor(peer) == EventScheduler::kMaxScheduledEvents);
+    // Full is still full, and honesty about that is the point: the horizon
+    // bounds how long a burst occupies the heap, not how much of it a burst
+    // can occupy.
+    REQUIRE_FALSE(scheduler.ScheduleLocalEvent(MakeEvent(NoteEventKind::kNoteOn), kNowUs));
+
+    EventScheduler::Delivery delivery;
+    std::size_t delivered = 0;
+    while (scheduler.PopReady(kNowUs, delivery)) ++delivered;
+    REQUIRE(delivered == EventScheduler::kMaxScheduledEvents);
+    REQUIRE(scheduler.ScheduledCount() == 0);
+    // The player has their own notes back, in the same block, with no flush
+    // and no departure and no panic.
+    REQUIRE(scheduler.ScheduleLocalEvent(MakeEvent(NoteEventKind::kNoteOn), kNowUs));
+}
+
+TEST_CASE("EventScheduler reclaims released slots, so join/leave churn never exhausts the table",
+          "[engine][event_scheduler][fast]") {
+    // What pins the removal of the monotonic peer count: with allocation only
+    // ever appending at it, a released slot was never reusable, and after
+    // kMaxPeers joins and leaves every lookup fell through to the aliasing
+    // fallback. Twenty distinct ids through eight slots is only survivable
+    // because each release returns one.
+    constexpr std::int64_t kBlockPeriodUs = 2666;
+    EventScheduler scheduler;
+    // Before the loop, not after: without it the closing MinTargetUs check
+    // would compare zero against zero and pass for the wrong reason.
+    scheduler.SetBlockPeriodUs(kBlockPeriodUs);
+
+    for (std::uint16_t peer = 1; peer <= 20; ++peer) {
+        REQUIRE(scheduler.JitterBufferFor(peer).MinTargetUs() == kBlockPeriodUs);
+        scheduler.ReleasePeer(peer);
+        REQUIRE(scheduler.JitterBufferIfPresent(peer) == nullptr);
+    }
+
+    // A real slot with the floor applied, not the last one aliased.
+    REQUIRE(scheduler.JitterBufferFor(99).MinTargetUs() == kBlockPeriodUs);
+    REQUIRE(scheduler.peersExhausted() == 0);
 }

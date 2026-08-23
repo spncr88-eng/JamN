@@ -14,10 +14,13 @@ scheduling it, and handing what is due back to `jamn_app` to play
 through a peer strip's instrument. Note placement is quantised to one
 audio block for now.
 
-Not yet real: nothing plays *local* input (there is no input path until
-Wave 6), and the GUI shows none of this. This page still describes the
-Phase 0 audio path in the detail below; bringing the rest of it current
-is Phase 0.5b's closing task.
+Local input plays: a player's own notes reach the audio path from the
+on-screen piano and from computer-keyboard capture, monitored live
+rather than scheduled. The GUI shows the session roster, and per-peer
+timing behind a toggle. What has not been done is the acceptance
+measurement - the latency, soak and Tailscale runs need two real
+machines, so this page does not yet claim Phase 0.5b is closed. The
+Phase 0 audio path is still described in the detail below.
 
 Phase 0's audio signal path:
 
@@ -54,24 +57,24 @@ real-time constraints on everything from `JamAudio::Process` down;
 `docs/MODULE_OWNERSHIP.md` covers what each module in this chain owns
 and what it doesn't yet.
 
-Phase 0.5a's timing/network core, sim-only and headless (no ENet, no
-audio device, no GUI - see `docs/PROTOCOL.md` and `docs/CLOCK.md`):
+Phase 0.5a's timing/network core, which was sim-only and headless when
+it was written (see `docs/PROTOCOL.md` and `docs/CLOCK.md`):
 
 ```
 BurstAssembler                          (jamn_engine, K=3 redundancy)
   -> jamn_proto encode/decode           (PacketHeader + TLV framing)
-  -> ITransport                         (SimTransport in 0.5a; EnetTransport in 0.5b)
+  -> ITransport                         (SimTransport in tests; EnetTransport on a real socket)
   -> DedupeRing                         (jamn_engine, receiver side)
   -> ClockSync / JitterBuffer / EventScheduler
 ```
 
 `EventScheduler`'s `IDeadlineResolver` seam and `ClockSync`'s
-`SessionTime` offset model are the pieces `AudioClock` and the real
-audio callback will connect into in 0.5b - see the "designed, not
-built" status still standing in `docs/CLOCK.md` for exactly what
-remains.
+`SessionTime` offset model are what `AudioClock` and the real audio
+callback connect into, and both connections are made - see
+`docs/CLOCK.md`'s status section for how far any of it has been taken
+against real hardware.
 
-## Threads, and the one crossing point that exists so far
+## Threads, and where they cross
 
 This section describes the Phase 0 audio path specifically. The
 engine path now has a second crossing of its own: `NoteCrossing`, one
@@ -88,8 +91,8 @@ two places, both a single `SpscRing` instance and nothing else:
 `JamAudio::Process()` pops; and T6.1's local-monitoring ring inside
 `AudioRuntime`, where a player's own notes are pushed by the message
 thread and drained at block start. The second has one producer because
-every local input source - the on-screen piano today, computer-keyboard
-capture when it exists - funnels through one message-thread entry point
+every local input source - the on-screen piano and computer-keyboard
+capture alike - funnels through one message-thread entry point
 in `jamn_app` before reaching it. Gain, mixer controls and device state cross the
 same boundary through plain atomics (`MasterBus`'s gain target, each
 `Strip`'s volume/mute/solo and its non-owning instrument pointer,
@@ -101,11 +104,11 @@ violation of it.
 
 A third thread is now real: `jamn_engine`'s `NetThread` drives
 `PeerRuntime::Service` whenever `jamn_app` was given `--listen` or
-`--connect`. It does not yet cross into the audio thread - a received
-note reaches `NoteCrossing` and waits there, because nothing drains it
-from the callback yet. When that wiring lands, `NoteCrossing` becomes
-the second cross-thread boundary in this file alongside `TriggerRing`,
-and this section covers it then.
+`--connect`. It crosses into the audio thread through `NoteCrossing`,
+one `SpscRing` lane per peer, drained by `AudioRuntime::Service` at
+block start. A fourth crossing runs the other way: a per-peer timing
+snapshot pushed from the audio thread through its own `SpscRing` and
+read by the message thread for the diagnostics panel.
 
 ## Build topology
 
@@ -123,16 +126,20 @@ Both sanitizer presets are deliberately core-only: they never build
 JUCE, so they run fast enough to use routinely and never need to catch
 issues in code outside their own scope.
 
-Two ctest labels exist: `fast` (the JUCE-free suite - `jamn_core_tests`,
+Three ctest labels exist: `fast` (the JUCE-free suite - `jamn_core_tests`,
 `jamn_proto_tests`, `jamn_net_tests`, `jamn_dsp_tests`,
-`jamn_engine_tests`, `jamn_bench_tests` - which must run identically
-under `core-only` and the full build, and must never link JUCE) and
-`app` (`jamn_app_smoke`, which runs the real `jamn_app --headless`
-binary and links JUCE). `./build_and_test_linuxmac.sh` /
-`build_and_test_windows.bat` run the module-boundary check, both
-`fast` suites, and `app`, in that order - see those scripts for the
-exact sequence rather than trusting a summary of it here, per
-`AGENTS.md`'s Fast path.
+`jamn_engine_tests`, `jamn_session_tests`, `jamn_bench_tests` - which
+must run identically under `core-only` and the full build, and must
+never link JUCE), `app` (the JUCE-linking cases: `jamn_app_smoke`,
+`jamn_platform_tests`, `jamn_ui_tests`, and the device-capture check
+that compares audio taken through JUCE's real device path against the
+same signal rendered offline), and `net` (cases that bind real sockets
+on 127.0.0.1, so they exist only in the full build).
+`./build_and_test_linuxmac.sh` / `build_and_test_windows.bat` run the
+module-boundary check, the protocol-doc check, both `fast` suites,
+`app` and `net`, in that order - see those scripts for the exact
+sequence rather than trusting a summary of it here, per `AGENTS.md`'s
+Fast path.
 
 ## Where each subject is documented
 
@@ -144,9 +151,9 @@ exact sequence rather than trusting a summary of it here, per
   audio callback.
 - `docs/PROTOCOL.md` - the wire protocol's compatibility rules (law
   today), its packet/message-type format (built, in `jamn_proto`), and
-  ENet channel assignment (still unbuilt - `EnetTransport` is 0.5b
-  scope).
+  ENet channel assignment (built for channels 0-2 in `EnetTransport`;
+  the Audio channels are a later phase).
 - `docs/CLOCK.md` - the timebase design: the three time types, peer
-  clock synchronization, and the scheduler (all built, in `jamn_core`
-  and `jamn_engine`) - `AudioClock` alone is still designed, not
-  built, until 0.5b.
+  clock synchronization, the scheduler and `AudioClock` (all built, in
+  `jamn_core` and `jamn_engine`), and the fact that none of it has yet
+  been driven by a real device.

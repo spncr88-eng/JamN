@@ -1,22 +1,27 @@
 # Clock and timebase
 
-## Status: built, but never driven by a real device
+## Status: built, with Clock 2 read off real hardware once
 
 Everything on this page is built: the three time types, `ClockSync`
 (Clock 1) and the one-scheduler-two-resolvers design as of Phase 0.5a,
 `AudioClock` (Clock 2) since. All of it is real, tested code in
-`jamn_core` and `jamn_engine` - but all of it has been exercised in
-virtual or synthetic time only, never against a real audio device or a
-GUI (see `docs/PROTOCOL.md`'s scope fence). ENet is no longer on that
-list: Clock 1's exchange runs over a real socket as of 0.5b.
-Clock 2 (`AudioClock`) is built and unit-tested against synthetic
-callback streams, but has never been fed by a real audio device - that
-last step, and the scheduler wiring that consumes it, is 0.5b's
-remaining work.
-`modules/jamn_platform/src/juce_audio_device.cpp`'s real-time callback
-now accumulates the `(cumulative samples, steady-clock time at callback
-entry)` pair Clock 2 takes as input, and reports it through
-`JuceAudioDevice::TakeBlockTiming`.
+`jamn_core` and `jamn_engine`, and most of it has been exercised in
+virtual or synthetic time. Two parts have gone further. Clock 1's
+exchange runs over a real ENet socket rather than `SimTransport`. And
+Clock 2 has been driven by a real audio device, where it reported a
+materially tighter rate estimate than a crude two-point measurement of
+the same device - the DLL doing the job it exists for. That reading was
+taken on one machine, once, so it is evidence the model works and not a
+claim about behaviour across devices.
+
+What has **not** been read on hardware is the structured block-timing
+line. `modules/jamn_platform/src/juce_audio_device.cpp`'s real-time
+callback accumulates the `(cumulative samples, steady-clock time at
+callback entry)` pair Clock 2 takes as input and reports it through
+`JuceAudioDevice::TakeBlockTiming`, but that reporting path is newer
+than the reading above and has so far only run against ALSA's userspace
+`file` plugin, which free-runs instead of pacing - so it establishes
+that the samples are right and says nothing about timing.
 
 **There is no hardware timestamp to use on this platform**, which an
 earlier version of this page claimed there was. JUCE's
@@ -54,9 +59,9 @@ yet - the tempo map it's derived through is Phase 2b scope.
 
 Built: `modules/jamn_engine/include/jamn_engine/clock_sync.h`
 (`ClockSync`). NTP-style exchange over the same UDP socket used for
-everything else - in 0.5a this runs entirely over `SimTransport`
-(`docs/PROTOCOL.md`'s scope fence); the real ENet-backed exchange is
-0.5b.
+everything else. It ran over `SimTransport` only in 0.5a; the
+ENet-backed exchange is real now, and `SimTransport` remains the
+headless-test path rather than the only one.
 
 ```
 rtt    = (t4-t1) - (t3-t2)
@@ -77,66 +82,134 @@ offset = ((t2-t1) + (t3-t4)) / 2
   for a large offset error (a laptop sleeping, a host restarting): it
   forces a re-lock, and the re-lock **flushes pending events with
   note-offs for everything currently held** - a stuck note is worse
-  than a dropped one.
+  than a dropped one. It also **discards that peer's measured transit
+  history and the playout target standing on it**, because every one of
+  those samples was measured against the offset that just moved and is
+  wrong by however far it went. The estimate restarts from the block
+  period floor rather than decaying toward the truth: a target grows
+  instantly but shrinks by only a millisecond every two seconds, so
+  decaying from a wrong value would cost a peer minutes of inflated
+  latency rather than an instant reset - about six and a half minutes to
+  come down from the 200ms clamp at that rate, whether or not the peer
+  keeps playing. (The shrink used to advance only when an event arrived
+  for that peer, which made a quiet peer's cost indefinite rather than
+  bounded to those six and a half minutes; it is now advanced once per
+  audio block regardless, so a quiet peer decays at the same rate an
+  active one does - see `JitterBuffer::AdvanceShrinkClock`.)
+- **A first lock discards transit history too - the same mechanism on a
+  different trigger.** Worth being exact about what lock means, because
+  the bullet above is easy to read as "no estimate until lock": the
+  estimate tracks min-RTT from the very first folded sample, and lock is
+  when it stops being *stepped*, not when it starts existing. But for the
+  one round trip before that first sample lands there genuinely is no
+  estimate, and a peer's notes convert through zero. Between two real
+  machines that error is the whole difference in their uptimes -
+  arbitrary in sign and size - and one sample of it in the inflating
+  direction pins the playout target at its 200ms clamp for the six and a
+  half minutes it takes to shrink back. So a peer's first lock discards
+  that peer's measured transit history, exactly as a re-lock does. **Once
+  per occupancy, not once per lock flag**: a re-lock resets the sample
+  count, so the flag itself reads false again for eight samples
+  afterwards, and firing on that edge would throw away history the peer
+  had honestly re-earned.
+- **In that same window, a peer whose clock is *ahead* has its notes played
+  immediately rather than scheduled.** The two directions of that
+  arbitrary-sign error are not symmetric. A peer whose clock is behind
+  produces a deadline in the past, and the late-drop policy already handles
+  it. A peer whose clock is ahead produces one hours in the *future*, which
+  nothing removes: the scheduler's heap is fixed-capacity and shared with
+  every other peer and with the local player, so enough of them stop the
+  player's own notes from sounding, permanently, and a correct clock arriving
+  later cannot undo it. `EventScheduler::kMaxScheduleHorizonUs` is the bound
+  that catches this - see "One scheduler, two resolvers" below.
+- **A re-lock is published after the offset that caused it.** The
+  counter the audio thread watches is bumped only once the new offset
+  is readable, so a reader that saw a re-lock is guaranteed to be
+  converting through the offset it was told about, not the one it
+  replaced. Without that ordering, the block that discards the poisoned
+  history could refill it from the same stale offset in the same breath.
 - **Known-unfixable bias.** The offset estimate is biased by half the
   network path's asymmetry, and no algorithm can remove that bias -
   the information simply is not present in round-trip measurements.
   It is small on a LAN and can be several milliseconds over an
   asymmetric path. The mitigation is a per-peer manual playout-offset
   slider (`ClockSync::SetManualOffsetUs`, clamped to +-50ms), not a
-  smarter estimator - built, but not yet wired to any UI, since there
-  is no GUI touching this code path until 0.5b. This is written down
+  smarter estimator - built, and still not wired to any UI. A GUI does
+  touch this code path now (the diagnostics panel reads per-peer
+  timing), so the only thing missing is the control itself: the
+  function's only callers today are its own tests. This is written down
   here specifically so nobody spends time trying to algorithmically fix
   something the measurements cannot resolve.
-- **Poll cadence is a 1:1 multiplier on clock error, and minimum-RTT
-  selection cannot filter it.** A ping waits in the responder's socket
-  until that peer's next `PeerRuntime::Service`, and so does the pong
-  on the way back; the two waits enter the estimate as `(d1 - d2) / 2`.
+- **An unflushed send was the dominant term, corrected 2026-08-23 - this
+  paragraph used to attribute the error to the poll loops' phase
+  relationship, and that attribution was wrong.** `EnetTransport::Send`
+  only calls `enet_peer_send`, which *queues* - bytes reach the wire only
+  inside `enet_host_service`, which runs inside `Poll`.
+  `PeerRuntime::Service` ran `Poll` before `SendDueClockPings`, so a
+  ping's `t1` was stamped a whole poll period before the bytes actually
+  left. The pong leg had no matching delay - `HandleClockPing` runs
+  *inside* `Poll`'s own dispatch, and ENet flushes outgoing commands on
+  the same call that delivers the ping. That asymmetry biased every
+  sample by a constant `~+P/2` (P = the poll period), which minimum-RTT
+  selection cannot filter - every sample carries the same bias *and* the
+  same RTT, so there is no less-contaminated sample to pick.
 
-  The part that matters is that **those waits do not resample**. Both
-  peers poll on a fixed period, so the phase between their loops is
-  near-constant and drifts only as slowly as their periods differ -
-  which makes `d1` and `d2` near-constant, and the error a systematic
-  bias rather than noise. Min-RTT selection is powerless against it:
-  every sample carries the same bias *and* the same RTT, so there is no
-  less-contaminated sample to pick. This is the one place the
-  "minimum-RTT, not averaging" rule above does not buy what it usually
-  buys.
+  **Fixed by `ITransport::Flush()`**, called at the end of
+  `PeerRuntime::Service` right after the sends it just queued -
+  `transport.h`'s `Flush()` doc comment states the contract: `Send` only
+  queues, `Flush` is what a caller whose packet carries its own send
+  timestamp must call before that timestamp is read back. `EnetTransport`
+  maps it to `enet_host_flush`; `SimTransport` is a no-op, since its
+  `Send` already delivers immediately, which is also why no sim test ever
+  saw this. `maintainer/PING_FLUSH_PLAN.md` has the full diagnosis,
+  including a signed-offset measurement that discriminates the two models
+  directly: before the fix, offset samples at every poll interval were
+  one-sided (mean ~`+P/2`, essentially never negative); after, the mean
+  collapses toward zero and the samples straddle it.
 
-  Measured on loopback, true offset exactly zero, so every microsecond
-  reported is error. The p99 tracks the poll interval at roughly 1:1:
+  **A real, smaller residual remains**, and *that* is the poll-loops'-phase
+  effect the paragraph above originally (mis)credited with the whole
+  error. Measured on loopback, true offset exactly zero, so every
+  microsecond reported is error:
 
-  | poll interval | offset p99 |
-  |---|---|
-  | 50us | 59us |
-  | 250us | 205us |
-  | 1000us | 934us |
-  | 4000us | 2772us |
+  | poll interval | p99 before the flush fix | p99 after |
+  |---|---|---|
+  | 50us | 59us | 26us |
+  | 250us | 205us | 131us |
+  | 1000us | 934us | 466us |
+  | 4000us | 2772us | 1812us |
 
   Were the waits independently resampled per exchange, the same code
   filters down to ~0.15x the interval instead - confirmed off-engine by
-  feeding `ClockSync` both distributions.
+  feeding `ClockSync` both distributions; the after-fix figures above sit
+  around 0.45-0.52x, matching a residual phase-locked relationship rather
+  than the ~1.0x fully-correlated one the unflushed queue produced.
 
-  The practical consequence is a requirement, not an observation:
-  **whatever drives `PeerRuntime::Service` should poll at or under
-  ~250us.** A 1ms loop spends roughly twice criterion #1's whole 500us
-  budget before the network contributes anything. `PeerRuntime` itself
-  still has no knob for this - the cadence belongs entirely to the
-  caller's loop - but the caller the app uses,
-  `jamn_engine`'s `NetThread`, defaults to 250us and sleeps on an
-  absolute schedule rather than a relative one, so the overshoot does
-  not compound. It reports the interval it actually achieved
-  (`NetThread::TakeCadence`, printed by `jamn_app --headless`), because
-  the budget above is spent against the achieved figure, not the
-  requested one. Anything else driving `Service` directly - a bench
-  backend, a test harness - still picks its own cadence and is still
-  bound by this paragraph. Reproduce any row above with `jamn_bench
-  --backend loopback-clock --duration-seconds N --poll-interval-us N`.
+  **The "poll at or under ~250us" requirement loosens, but is not
+  retired.** Most of the old 1:1 coupling was the flush bug, not an
+  intrinsic property of polling - the after-fix table shows even a 1000us
+  poll now lands under criterion #1's 500us budget on this one-box
+  reading (466us). Still bound `Service`'s cadence in proportion to the
+  budget you need, not on the assumption of a hard 250us floor: the
+  caller the app uses, `jamn_engine`'s `NetThread`, still defaults to
+  250us on an absolute `sleep_until` schedule and reports the interval it
+  actually achieved (`NetThread::TakeCadence`, printed by `jamn_app
+  --headless`), because the budget is spent against the achieved figure,
+  not the requested one. Anything else driving `Service` directly - a
+  bench backend, a test harness - still picks its own cadence. Reproduce
+  any row above with `jamn_bench --backend loopback-clock
+  --duration-seconds N --poll-interval-us N`.
 
-  A known mitigation, not built: jittering the ping *send* time within
-  the poll period would decorrelate `d1` across exchanges and hand
-  min-RTT selection back its usual advantage. `ClockSync::ShouldPing`
-  is where that would go.
+  **Jitter, the mitigation this paragraph used to name as "not built," is
+  retired rather than built.** It targeted the wrong mechanism, and could
+  not have worked regardless: `PeerRuntime::Service` fires only at fixed
+  poll ticks on a uniform absolute schedule, so jittering `ShouldPing`'s
+  deadline just selects a different tick at the same phase relative to
+  the remote's grid - real decorrelation would require moving the poll
+  loop's own phase. `maintainer/TODO.md` carries the residual (now this
+  paragraph's own numbers) as a `[NEEDS DECISION]` entry, to be judged
+  against a real two-machine run rather than planned from a one-box
+  reading.
 
 ## Clock 2: device sample clock against steady clock
 
@@ -184,8 +257,53 @@ refuses to install any resolver that does, so the actual
 `MusicalResolver::ComputeDeadline` body is provably unreachable, not
 merely untested - it has no `TempoMap` to resolve against yet
 (Phase 2b). This matters because the resolver runs on the audio thread
-once one exists (see Clock 2 below); "unimplemented" can never mean
+once one exists (see Clock 2 above); "unimplemented" can never mean
 `throw` there.
+
+**A deadline has a horizon, and past it the offset is not believed.**
+`EventScheduler::kMaxScheduleHorizonUs` is one second; an event resolving to a
+deadline further ahead than that is scheduled at the current block's `now`
+instead. The value is derived rather than chosen. Under `LiveResolver`,
+`deadline - now` is `playoutDelay - transit + (offsetTrue - offsetPublished)`:
+the playout delay is capped at 200ms, transit is non-negative, and a locked
+offset cannot be wrong by more than the 250ms re-lock threshold without a
+re-lock firing - so about 450ms is the worst legitimate value, and a second is
+better than twice it. A larger horizon is ruled out from the other side: at a
+player's ~100 events/s a full horizon of legitimately queued events is 100
+entries against a 256-entry heap, and two seconds would put one peer alone
+within reach of filling it.
+
+This is not a refusal to play pre-lock notes - it is what makes playing them
+mean something. The pre-lock policy is to schedule anyway rather than leave the
+first seconds of a session silent, and in the clock-ahead direction that
+promise was not being kept: those notes were scheduled at an unreachable
+deadline and never sounded. They now sound at zero added delay. A clamped
+event is accepted, not dropped, and is counted per peer by
+`EventScheduler::HorizonClampsFor`.
+
+**A musical resolver has to revisit this.** A bar boundary can legitimately be
+seconds out, and both bounds above are `LiveResolver`'s. `MusicalResolver`
+reports itself unimplemented and `SetResolver` refuses to install it, so the
+constant is provably safe today rather than merely untested - but it is the
+first thing Phase 2b touches.
+
+The scheduler's per-peer state - the jitter buffer and `state_rev` - is
+released when that peer's link goes down, so a recycled transport link
+id never inherits the previous occupant's playout target. Discarding a
+departed peer's queued events is only half of it: a playout target grows
+instantly and shrinks by a millisecond every two seconds, so an
+inherited one would penalise the next player on that id for tens of
+seconds after the peer that earned it left.
+
+Releasing the slot is not the only way that state is discarded, and the
+three cases are deliberately different operations. A departure *releases*
+the slot, taking `state_rev` and the late-drop tally with it. A re-lock
+only *resets* the transit history inside a slot the peer still holds: the
+peer has not gone anywhere, so its `state_rev` is still the one the
+protocol agreed on, and only what was measured against the moved offset
+is invalid. A peer's *first* lock resets the same history for the same
+reason, the offset having been absent rather than moved, and it happens
+once for as long as that peer holds the slot.
 
 **Non-negotiable, in both modes:** a player's own local input is
 always monitored live, never delayed to align with anyone else's

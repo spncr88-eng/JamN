@@ -24,6 +24,7 @@ class CountingTransport final : public jamn::net::ITransport {
 public:
     bool Send(jamn::net::PeerId, jamn::net::Channel, const std::uint8_t*, std::size_t) override { return true; }
     void Poll(std::int64_t) override { polls.fetch_add(1, std::memory_order_relaxed); }
+    void Flush() override {}
     void SetReceiveCallback(ReceiveCallback) override {}
     void SetPeerEventCallback(PeerEventCallback) override {}
     void Disconnect(jamn::net::PeerId) override {}

@@ -11,6 +11,7 @@ add_library(jamn_proto STATIC
     src/join_auth.cpp
     src/clock_pingpong.cpp
     src/leave.cpp
+    src/peer_joined.cpp
 )
 target_include_directories(jamn_proto PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -34,6 +35,7 @@ if(BUILD_TESTING)
         tests/join_auth_tests.cpp
         tests/clock_pingpong_tests.cpp
         tests/leave_tests.cpp
+        tests/peer_joined_tests.cpp
     )
     target_link_libraries(jamn_proto_tests PRIVATE jamn_proto Catch2::Catch2WithMain)
     # Absolute paths, not relative - ctest's working directory is the build

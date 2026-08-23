@@ -54,6 +54,8 @@ class SimTransport : public ITransport {
 public:
     bool Send(PeerId peer, Channel channel, const std::uint8_t* data, std::size_t len) override;
     void Poll(std::int64_t nowUs) override;
+    // Nothing to flush: Send already delivers into SimNetwork at call time.
+    void Flush() override {}
     void SetReceiveCallback(ReceiveCallback callback) override;
     void SetPeerEventCallback(PeerEventCallback callback) override;
     void Disconnect(PeerId peer) override;

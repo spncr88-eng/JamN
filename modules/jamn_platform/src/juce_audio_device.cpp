@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "jamn_core/realtime_scope.h"
+#include "jamn_platform/output_channel_bridge.h"
 
 namespace jamn::platform {
 namespace {
@@ -75,6 +76,7 @@ std::string JuceAudioDevice::Open(int numOutputChannels,
     startedTypeName_.fill('\0');
     startedOutputLatency_ = -1;
     frames_ = 0;
+    framesPublished_.store(0, std::memory_order_relaxed);
     firstEntryNs_ = 0;
     lastEntryNs_ = 0;
     previousEntryNs_ = 0;
@@ -220,23 +222,8 @@ void JuceAudioDevice::audioDeviceIOCallbackWithContext(const float* const* input
     // the block has been prepared measures this function, not the device.
     RecordBlock(numSamples);
 
-    const int usable = std::min(numOutputChannels, kMaxOutputChannels);
-    int usableChannels = 0;
-    for (int channel = 0; channel < usable; ++channel) {
-        if (outputChannelData[channel] != nullptr) {
-            channelPointers_[usableChannels++] = outputChannelData[channel];
-        }
-    }
-
-    // Any channel beyond kMaxOutputChannels still holds undefined data and
-    // would play back as noise if left untouched - JUCE's own header warns
-    // that unopened/unfiltered channels are not pre-zeroed.
-    for (int channel = usable; channel < numOutputChannels; ++channel) {
-        if (outputChannelData[channel] != nullptr) {
-            std::fill_n(outputChannelData[channel], numSamples, 0.0f);
-        }
-    }
-
+    const int usableChannels = BridgeOutputChannels(outputChannelData, numOutputChannels, numSamples,
+                                                    channelPointers_.data(), kMaxOutputChannels);
     callback_(channelPointers_.data(), usableChannels, numSamples);
 }
 
@@ -268,6 +255,12 @@ void JuceAudioDevice::RecordBlock(int numSamples) {
     // is the run's total, one block further along.
     frames_ += numSamples;
     ++blocks_;
+
+    // The one counter a caller may read while the device is live. Every
+    // other member here is audio-thread-only and TakeBlockTiming refuses
+    // until Close() for exactly that reason, but a run bounded by frames
+    // has to see the count as it grows.
+    framesPublished_.store(frames_, std::memory_order_relaxed);
 }
 
 void JuceAudioDevice::audioDeviceAboutToStart(juce::AudioIODevice* device) {

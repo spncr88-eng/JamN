@@ -71,6 +71,15 @@ public:
     // same code path.
     virtual void Poll(std::int64_t nowUs) = 0;
 
+    // Puts whatever Send has queued onto the wire. Send only queues - it does
+    // not transmit - so a caller that stamps a send timestamp into its own
+    // payload (ClockSync's ping t1, for one) must call Flush before that
+    // timestamp is read back, or the packet can sit unsent until the next
+    // Poll and the timestamp is wrong by a whole poll period. SimTransport
+    // has nothing to flush, since its Send already delivers into SimNetwork
+    // at call time.
+    virtual void Flush() = 0;
+
     // Invoked once per received packet, inside Poll, on the polling thread
     // (see Poll's contract above).
     using ReceiveCallback = std::function<void(PeerId from, Channel channel, jamn::core::ByteReader& body)>;
@@ -83,9 +92,25 @@ public:
     using PeerEventCallback = std::function<void(PeerId peer, PeerEvent event)>;
     virtual void SetPeerEventCallback(PeerEventCallback callback) = 0;
 
-    // Tears the link to peer down. The matching kDisconnected PeerEvent is
-    // reported from a later Poll, not from inside this call. Disconnecting
-    // a peer that is already gone is a no-op, not an error.
+    // Tears the link to peer down, **after whatever is already queued for
+    // it has gone out**. The matching kDisconnected PeerEvent is reported
+    // from a later Poll, not from inside this call. Disconnecting a peer
+    // that is already gone is a no-op, not an error.
+    //
+    // The drain is part of the contract, not an implementation detail. The
+    // one thing anybody disconnects a peer *for* is to tell it something
+    // first - SessionHost::Refuse sends a Leave naming the cause and then
+    // hangs up - and a transport that discards that packet turns every
+    // refusal into an unexplained one. ENet's plain enet_peer_disconnect
+    // does exactly that (it calls enet_peer_reset_queues first), which is
+    // how the version-mismatch report was unreachable over a real socket
+    // for a while: SimTransport delivered the Leave, so no `fast` test
+    // could see it.
+    //
+    // There is deliberately **no** immediate-drop variant. If one is ever
+    // needed - a peer flooding the room, a shutdown that must not wait -
+    // add it then, under a name that says so, so the choice is visible at
+    // the call site rather than inherited by accident.
     virtual void Disconnect(PeerId peer) = 0;
 };
 

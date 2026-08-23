@@ -56,15 +56,23 @@ bool PeerRuntime::AddPeer(PeerId peer) {
         slots_[i].link = peer;
         slots_[i].inUse = true;
         // The re-lock fires synchronously inside AddSample, on this thread.
-        // All it may do is bump a counter: "flush every held note" is
-        // audio-thread state, and reaching into EventScheduler from here
+        // All it may do is note which slot re-locked: "flush every held note"
+        // is audio-thread state, and reaching into EventScheduler from here
         // would be exactly the cross-thread mutation the counter exists to
-        // avoid.
-        slots_[i].clockSync.SetReLockCallback(
-            [this, i] { slotReLockGen_[i].fetch_add(1, std::memory_order_release); });
+        // avoid. The counter itself is bumped by HandleClockPong once the new
+        // offset is published, since a bump the audio thread can see ahead of
+        // that offset would hand it a re-lock it cannot yet act on.
+        slots_[i].clockSync.SetReLockCallback([this, i] { pendingReLockSlot_ = i; });
 
         slotOffsetUs_[i].store(0, std::memory_order_relaxed);
         slotOffsetLocked_[i].store(false, std::memory_order_relaxed);
+        // Before the slotPeer_ store, not after, and that is the whole point
+        // of the counter: the audio thread reads the id first and the
+        // generation second, so a bump sequenced ahead of the release-store
+        // is guaranteed visible to anyone who saw the new id. Bumping after
+        // would admit a stale-generation/new-id pair - exactly the miss this
+        // exists to close.
+        slotOccupancyGen_[i].fetch_add(1, std::memory_order_release);
         // Published last, with release: it is what says the others are
         // this peer's, so the audio thread must not see it before them.
         slotPeer_[i].store(peer, std::memory_order_release);
@@ -74,9 +82,21 @@ bool PeerRuntime::AddPeer(PeerId peer) {
 }
 
 void PeerRuntime::RemovePeer(PeerId peer) {
+    // Above the no-slot guard on purpose. Placing it below would be correct
+    // only because IsDuplicate is currently unreachable without a slot, and
+    // leaving that coupling implicit is how the ring came to outlive its
+    // link in the first place. On an unknown link this is a no-op scan of 8.
+    dedupe_.Reset(peer);
+
     const std::size_t slot = FindSlot(peer);
     if (slot == kNoSlot) return;
 
+    // Ahead of the retirement store for the same reason AddPeer bumps ahead
+    // of its publication. Bumped on the way out as well as the way in so the
+    // counter means "occupancy changed" rather than "somebody joined": a
+    // leave with no rejoin is already caught by the id diff, but a counter
+    // that only counted joins would be a worse thing to reason about.
+    slotOccupancyGen_[slot].fetch_add(1, std::memory_order_release);
     // Retired before the state it describes is torn down, so the audio
     // thread never reads an offset belonging to a peer that has gone.
     slotPeer_[slot].store(kNoPeer, std::memory_order_release);
@@ -118,6 +138,11 @@ std::uint32_t PeerRuntime::ReLockGeneration(std::size_t slot) const {
     return slotReLockGen_[slot].load(std::memory_order_acquire);
 }
 
+std::uint32_t PeerRuntime::OccupancyGeneration(std::size_t slot) const {
+    if (slot >= kMaxPeers) return 0;
+    return slotOccupancyGen_[slot].load(std::memory_order_acquire);
+}
+
 bool PeerRuntime::SubmitLocalEvent(const jamn::proto::NoteEvent& event, std::int64_t eventTimeUs) {
     LocalEvent local;
     local.event = event;
@@ -136,6 +161,11 @@ void PeerRuntime::Service(std::int64_t nowUs) {
     DrainLocalEvents();
     SendDueClockPings();
     SendDueBurst();
+
+    // A ping's t1 above is stamped before this call, so the bytes have to
+    // actually leave inside it - otherwise Send has only queued them, and t1
+    // is wrong by however long they sit until the next Poll flushes them.
+    transport_.Flush();
 }
 
 void PeerRuntime::DrainLocalEvents() {
@@ -329,6 +359,11 @@ void PeerRuntime::HandleNoteBurst(PeerId from, std::size_t slot, ByteReader& val
 
         NoteCrossing::RemoteNote note;
         note.peer = from;
+        // Stamped by the same thread that bumps it in AddPeer/RemovePeer, so
+        // program order alone orders the two and relaxed is enough. Reaching
+        // for the member rather than OccupancyGeneration(): that accessor is
+        // the audio thread's, and this is the publisher reading its own.
+        note.occupancyGen = slotOccupancyGen_[slot].load(std::memory_order_relaxed);
         // The sender's own clock, unconverted: turning it into a local time
         // needs this peer's offset applied on the audio thread, which is
         // where every timestamp conversion lives (docs/CLOCK.md).
@@ -386,6 +421,11 @@ void PeerRuntime::HandleClockPong(std::size_t slot, ByteReader& value) {
     sample.t3 = pong.t3;
     sample.t4 = serviceNowUs_;
 
+    // Cleared before the fold, set again only if this sample re-locks. There
+    // is no early return between here and the bump below, and the only one in
+    // this function is the decode failure above, so the flag cannot survive
+    // into a later pong.
+    pendingReLockSlot_ = kNoSlot;
     slots_[slot].clockSync.AddSample(sample, serviceNowUs_);
     ++stats_.clockSamplesFolded;
 
@@ -394,13 +434,31 @@ void PeerRuntime::HandleClockPong(std::size_t slot, ByteReader& value) {
     // previous value simply converts with a slightly older offset.
     //
     // Two independent stores, and deliberately not a pair that establishes
-    // any ordering between them: a reader can catch either one a beat
-    // stale. Both are hints - the worst case is one block converted with a
-    // slightly old offset, or one block declining to convert because the
-    // lock flag has not caught up yet. Making these a single atomic struct
-    // would buy consistency nothing here consumes.
+    // any ordering between them: a reader that saw no re-lock can catch
+    // either one a beat stale. Both are hints - the worst case is one block
+    // converted with a slightly old offset, or one block declining to convert
+    // because the lock flag has not caught up yet. Making these a single
+    // atomic struct would buy consistency nothing here consumes.
     slotOffsetUs_[slot].store(slots_[slot].clockSync.EstimatedOffsetUs(), std::memory_order_release);
     slotOffsetLocked_[slot].store(slots_[slot].clockSync.IsLocked(), std::memory_order_release);
+
+    // After the stores, never inside AddSample where the re-lock actually
+    // fires, and this is the mirror of AddPeer's argument above: publish
+    // first whatever the reader reads second. The audio thread takes the
+    // generation before the offset, so a bump sequenced after both
+    // release-stores is guaranteed visible together with them to anyone whose
+    // acquire-load sees it - which matters because a re-lock makes the audio
+    // thread discard that peer's transit history, and history refilled
+    // against the offset the re-lock just replaced is exactly the poison it
+    // was discarding.
+    //
+    // The race that remains is the harmless direction: a reader can see the
+    // new offset with the old generation, converting one block cleanly into a
+    // history the next block throws away anyway.
+    if (pendingReLockSlot_ != kNoSlot) {
+        slotReLockGen_[pendingReLockSlot_].fetch_add(1, std::memory_order_release);
+        pendingReLockSlot_ = kNoSlot;
+    }
 }
 
 }  // namespace jamn::engine

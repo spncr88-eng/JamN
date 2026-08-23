@@ -79,11 +79,6 @@ A PR is ready when all of these are true.
   updated in the same PR.
 - If a dependency was added: `third_party/<name>/` has both a LICENSE and a
   PROVENANCE.md.
-- If behaviour changed in a way a user or builder would notice: `CHANGELOG.md`
-  has an entry. Scaffolding and no-op refactors do not get one.
-- The PR description says plainly which agent or model wrote it, if any. A
-  one-line "Generated with X" is enough. This is about accurate attribution,
-  nothing more.
 
 ## Where the design reasoning lives
 

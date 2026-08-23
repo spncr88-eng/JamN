@@ -175,7 +175,19 @@ void EnetTransport::SetPeerEventCallback(PeerEventCallback callback) {
 void EnetTransport::Disconnect(PeerId peer) {
     ENetPeer* enetPeer = impl_->PeerOf(peer);
     if (enetPeer == nullptr) return;
-    enet_peer_disconnect(enetPeer, 0);
+    // _later, never plain enet_peer_disconnect: that one's first act is
+    // enet_peer_reset_queues, which frees outgoingCommands and
+    // outgoingSendReliableCommands - so a Leave queued microseconds earlier
+    // is destroyed before it can be sent. See ITransport::Disconnect for
+    // why the drain is the contract. With nothing queued, _later falls
+    // through to the immediate path itself, so this costs nothing in the
+    // common case.
+    enet_peer_disconnect_later(enetPeer, 0);
+}
+
+void EnetTransport::Flush() {
+    if (impl_->host == nullptr) return;
+    enet_host_flush(impl_->host);
 }
 
 void EnetTransport::Poll(std::int64_t /*nowUs*/) {

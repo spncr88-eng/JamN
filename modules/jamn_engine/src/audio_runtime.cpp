@@ -31,6 +31,43 @@ void AudioRuntime::RequestPanic() {
     panicRequested_.store(true, std::memory_order_release);
 }
 
+void AudioRuntime::PublishDiagnostics(PeerRuntime* runtime, std::int64_t nowUs) {
+    DiagnosticsSnapshot snapshot;
+    snapshot.nowUs = nowUs;
+    snapshot.scheduledCount = scheduler_.ScheduledCount();
+    snapshot.heldCount = scheduler_.HeldCount();
+    snapshot.notesRejectedByScheduler = stats_.notesRejectedByScheduler;
+    snapshot.peersExhausted = scheduler_.peersExhausted();
+
+    for (std::size_t slot = 0; runtime != nullptr && slot < kMaxPeers; ++slot) {
+        const jamn::net::PeerId peer = runtime->PeerAt(slot);
+        if (peer == PeerRuntime::kNoPeer) continue;
+
+        // JitterBufferIfPresent, never JitterBufferFor: the latter allocates
+        // a slot for any id it is handed, so a loop like this one asking it
+        // about ids that never played would claim the table. Null here is
+        // ordinary - a peer whose link is up but who has sent nothing holds
+        // no scheduler slot yet.
+        const JitterBuffer* jitter = scheduler_.JitterBufferIfPresent(peer);
+
+        PeerDiagnostics& row = snapshot.peers[slot];
+        row.peer = peer;
+        row.p99TransitUs = jitter != nullptr ? jitter->P99TransitUs(nowUs) : 0;
+        row.playoutTargetUs = jitter != nullptr ? jitter->CurrentTargetUs() : 0;
+        row.publishedOffsetUs = runtime->PublishedOffsetUs(slot);
+        row.offsetLocked = runtime->OffsetIsLocked(slot);
+        row.inboundDepth = runtime->crossing().DepthApprox(slot);
+        row.inboundDropped = runtime->crossing().DroppedCount(slot);
+        row.lateDrops = scheduler_.LateDropsFor(peer);
+    }
+
+    // A refused push is the ring being full, which means the message thread
+    // stopped draining. Dropping this snapshot is the correct answer -
+    // diagnostics are the one thing that may be lost - so the result is
+    // deliberately not checked and not counted.
+    diagnostics_.Push(snapshot);
+}
+
 std::size_t AudioRuntime::Service(PeerRuntime* runtime, std::int64_t cumulativeSamples, std::int64_t steadyNs,
                                    Note* out, std::size_t capacity) {
     // One reading of "now" for the whole block. Taking it again partway
@@ -40,6 +77,17 @@ std::size_t AudioRuntime::Service(PeerRuntime* runtime, std::int64_t cumulativeS
     const std::int64_t nowUs = steadyNs / 1000;
 
     clock_.Update(jamn::core::SampleTime(cumulativeSamples), steadyNs);
+
+    // The shrink is otherwise driven only by arriving events, so a peer who
+    // stops playing holds whatever target they last grew
+    // (JitterBuffer::AdvanceShrinkClock). Before the remote-note drain
+    // below, not after: if this block's shrink interval has elapsed, this
+    // call is what advances each peer's shared shrink clock for the tick,
+    // so a remote event landing later in the same block finds its own
+    // PlayoutTargetUs gate already satisfied at zero elapsed time and
+    // returns without re-evaluating - an active peer's target is therefore
+    // exactly what it would have been without this call.
+    scheduler_.AdvanceShrinkClocks(nowUs);
 
     // The player's own notes, before anything remote and with no
     // conversion, no jitter buffer and no deadline arithmetic between
@@ -76,20 +124,42 @@ std::size_t AudioRuntime::Service(PeerRuntime* runtime, std::int64_t cumulativeS
         // is what says whether it changed.
         const jamn::net::PeerId peer = runtime->PeerAt(slot);
         const std::uint32_t generation = runtime->ReLockGeneration(slot);
+        const std::uint32_t occupancy = runtime->OccupancyGeneration(slot);
 
         // A peer leaving costs exactly what a re-lock costs, and happens
         // far more often. Everything it had scheduled is meaningless now,
         // and among the discarded are the note-offs that would have ended
         // whatever it still has sounding - so without this its instrument
         // rings until something unrelated happens to stop it.
-        if (lastPeer_[slot] != peer) {
+        // Either half is a departure, and they are one branch rather than
+        // two on purpose: on a slot's first sight the id goes kNoPeer -> P
+        // *and* the occupancy counter goes 0 -> 1, so two branches would run
+        // the body twice. The id half alone misses a leave-and-rejoin into
+        // the same slot between two blocks, which presents an unchanged id;
+        // the occupancy half is what sees it.
+        if (lastPeer_[slot] != peer || lastOccupancyGen_[slot] != occupancy) {
             if (lastPeer_[slot] != PeerRuntime::kNoPeer) {
                 stats_.notesFlushedOnPeerLoss += scheduler_.FlushPeer(lastPeer_[slot]);
+                // After the flush, and the order is load-bearing rather than
+                // stylistic: ReleaseDueHeldEvents looks a held event's peer
+                // back up, so one surviving the release would re-allocate the
+                // departed peer's slot on the next block and the release would
+                // not stick. FlushPeer clearing that peer's held entries first
+                // is what makes it stick.
+                scheduler_.ReleasePeer(lastPeer_[slot]);
                 ++stats_.peersDeparted;
                 silence[slot] = lastPeer_[slot];
                 needsSilence[slot] = true;
             }
             lastPeer_[slot] = peer;
+            lastOccupancyGen_[slot] = occupancy;
+            // Outside the guard above, unlike the flush: the semantics are
+            // "the identity in this slot changed, so a latch about the old
+            // occupant is void", which includes a slot's first sight.
+            // RemovePeer fully resets the slot's ClockSync, so a rejoining
+            // peer genuinely restarts its sample count and genuinely
+            // deserves a fresh reset.
+            sawFirstLock_[slot] = false;
         }
 
         if (!haveReLockGen_[slot]) {
@@ -102,6 +172,14 @@ std::size_t AudioRuntime::Service(PeerRuntime* runtime, std::int64_t cumulativeS
             ++stats_.reLocksSeen;
             if (peer != PeerRuntime::kNoPeer) {
                 stats_.notesFlushedOnReLock += scheduler_.FlushPeer(peer);
+                // The flush discards deadlines computed against the old
+                // offset; this discards the measurements those deadlines were
+                // sized from, which the flush leaves behind and which outlive
+                // it by minutes. Order is immaterial between the two, unlike
+                // the departure branch above where it is load-bearing - and a
+                // departure landing in the same block has already released the
+                // slot, which makes this a no-op.
+                scheduler_.ResetTransitHistory(peer);
                 silence[slot] = peer;
                 needsSilence[slot] = true;
             }
@@ -110,13 +188,42 @@ std::size_t AudioRuntime::Service(PeerRuntime* runtime, std::int64_t cumulativeS
         const std::int64_t offsetUs = runtime->PublishedOffsetUs(slot);
         const bool offsetLocked = runtime->OffsetIsLocked(slot);
 
+        // Before the drain below, not after it: notes arriving this block
+        // cross an offset that is already trustworthy, so recording them and
+        // then throwing them away would be the wrong order.
+        //
+        // `peer` and `offsetLocked` are separate acquire loads, so the slot
+        // could change between them. Benign: AddPeer and RemovePeer both
+        // store the flag false, so a new occupant cannot present as already
+        // locked, and the departure branch clears the latch next block
+        // regardless.
+        if (offsetLocked && !sawFirstLock_[slot] && peer != PeerRuntime::kNoPeer) {
+            sawFirstLock_[slot] = true;
+            // Everything measured before this point was converted through an
+            // offset that was wrong by the whole clock difference for the
+            // first round trip after the join. Stats::transitResetsOnFirstLock
+            // says why the edge is the lock rather than that first pong.
+            scheduler_.ResetTransitHistory(peer);
+            ++stats_.transitResetsOnFirstLock;
+        }
+
+        // `occupancy` was read at the top of this iteration, two atomic loads
+        // ago, so a note the net thread publishes between there and here
+        // carries a newer generation and is dropped below. Dropping is the
+        // right side to err on: the departure branch for that occupancy has
+        // not run yet, so the previous occupant's scheduler state is still
+        // live underneath it, and the next block sees the rejoin anyway.
         NoteCrossing::RemoteNote note;
         for (std::size_t drained = 0; drained < kMaxDrainPerPeerPerBlock; ++drained) {
             if (!runtime->crossing().Consume(slot, note)) break;
 
-            if (peer == PeerRuntime::kNoPeer || note.peer != peer) {
+            if (peer == PeerRuntime::kNoPeer || note.peer != peer ||
+                note.occupancyGen != occupancy) {
                 // The lane's tail outlived the link that filled it. Drop
                 // rather than attribute it to whoever holds the slot now.
+                // The generation is the half that catches a rejoin onto the
+                // same slot, where the id repeats and so says nothing; a full
+                // stale lane clears in four blocks at the drain cap.
                 ++stats_.notesFromStaleSlot;
                 continue;
             }
@@ -205,12 +312,14 @@ std::size_t AudioRuntime::Service(PeerRuntime* runtime, std::int64_t cumulativeS
         // than the per-block reverse table it would take to avoid it -
         // and stays correct when a slot is re-claimed mid-block.
         //
-        // **The local peer must not enter that scan.**
-        // EventScheduler::kLocalPeerId and PeerRuntime::kNoPeer are the
-        // same value, 0xFFFF - deliberately, since neither is ever a real
-        // link - so a local note would match the first *empty* slot and be
-        // handed to whichever strip that is. Local input owns no slot, and
-        // a caller tells it apart by its peer id, not by this field.
+        // **The local peer is skipped rather than scanned for.** Local
+        // input owns no slot, and a caller tells it apart by its peer id,
+        // not by this field. EventScheduler::kLocalPeerId and
+        // PeerRuntime::kNoPeer are now distinct values, so the scan below
+        // would find no match for a local note on its own - this guard is
+        // kept anyway because it is cheap and it says in one place why
+        // local input never claims a strip, rather than leaving that to be
+        // inferred from the values never colliding.
         out[count].slot = kMaxPeers;
         if (runtime != nullptr && delivery.peer != EventScheduler::kLocalPeerId) {
             for (std::size_t slot = 0; slot < kMaxPeers; ++slot) {
@@ -231,6 +340,16 @@ std::size_t AudioRuntime::Service(PeerRuntime* runtime, std::int64_t cumulativeS
         ++stats_.blocksAtNoteCapacity;
     }
     stats_.notesDelivered += count;
+
+    // Last, so the queue depths describe the block's end state rather than a
+    // moment partway through it. Published with no session too: a solo player
+    // still has counters worth showing, and a panel that goes blank the
+    // moment nobody else is connected reads as broken.
+    if (!haveDiagnosticsTime_ || nowUs - lastDiagnosticsUs_ >= kDiagnosticsIntervalUs) {
+        lastDiagnosticsUs_ = nowUs;
+        haveDiagnosticsTime_ = true;
+        PublishDiagnostics(runtime, nowUs);
+    }
 
     return count;
 }

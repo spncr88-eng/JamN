@@ -7,8 +7,7 @@ Accepted.
 ## Context
 
 `docs/PROTOCOL.md` rule 5 states: "A `proto_major` bump requires an ADR
-(`docs/adr/`)." Phase 0.5a's `jamn_proto` work
-(`maintainer/PHASE_0_5_PLAN.md`'s Wave 2) is the first commit to make
+(`docs/adr/`)." Phase 0.5a's `jamn_proto` work is the first commit to make
 `proto_major = 1` binding on the wire - before this, `jamn_proto` was a
 5-line stub with no message types, no `PacketHeader`, and nothing that
 could negotiate a version at all.

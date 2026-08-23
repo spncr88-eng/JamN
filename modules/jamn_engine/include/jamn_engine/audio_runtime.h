@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "jamn_core/session_limits.h"
 #include "jamn_core/spsc_ring.h"
@@ -43,10 +44,11 @@ namespace jamn::engine {
 // it on one would make the app silent exactly when there is nobody else to
 // hear.
 //
-// Threading: every method is the audio thread, except Prepare and
-// SubmitLocalNote, which are the message thread. It reads PeerRuntime's
-// per-slot atomics, which the net thread publishes and never expects back,
-// and drains NoteCrossing, whose consumer side is this thread by contract.
+// Threading: every method is the audio thread, except Prepare,
+// SubmitLocalNote and PopDiagnostics, which are the message thread. It reads
+// PeerRuntime's per-slot atomics, which the net thread publishes and never
+// expects back, and drains NoteCrossing, whose consumer side is this thread
+// by contract.
 class AudioRuntime {
 public:
     static constexpr std::size_t kMaxPeers = jamn::core::kMaxPeers;
@@ -72,6 +74,18 @@ public:
     // The same bound as kMaxDrainPerPeerPerBlock, for the same reason: one
     // block's work stays bounded even if the ring filled during a stall.
     static constexpr std::size_t kMaxLocalDrainPerBlock = 32;
+
+    // How often a diagnostics snapshot is published. Human-paced, and
+    // deliberately not per block: at a 2.7ms block this is one publish per
+    // ~37, which is the difference between reusing SpscRing cheaply and
+    // filling it in three blocks.
+    static constexpr std::int64_t kDiagnosticsIntervalUs = 100'000;
+
+    // Four snapshots, not NoteCrossing's 128. Producer and consumer both run
+    // at ~10Hz, so a reader that fell behind wants the newest snapshot and
+    // has no use for the ones it missed - shallow is what keeps a stall from
+    // banking ten seconds of history nobody will read.
+    static constexpr std::size_t kDiagnosticsCapacity = 4;
 
     struct Note {
         jamn::net::PeerId peer = 0;
@@ -161,11 +175,45 @@ public:
         // precisely so this is detectable rather than a misattribution.
         std::uint64_t notesFromStaleSlot = 0;
         // Arrived for a slot whose offset has never locked. Scheduled
-        // anyway, against an assumed offset of zero, because refusing to
-        // play anything until the clock locks would make the first seconds
-        // of every session silent - but counted, because a session where
-        // this keeps climbing is one where the clock never locked.
+        // anyway, because refusing to play anything until the clock locks
+        // would make the first seconds of every session silent - but
+        // counted, because a session where this keeps climbing is one where
+        // the clock never locked.
+        //
+        // Only the notes before the *first folded pong* cross an assumed
+        // offset of zero; ClockSync tracks its best estimate from that
+        // sample onward, and lock is only when it stops being stepped. The
+        // rest of what this counts is converted through an approximately
+        // correct offset, so it is a convergence counter and not a
+        // poisoned-note counter.
+        //
+        // A convergence counter in both directions, and it did not used to
+        // be. A note crossing an assumed zero from a peer whose clock is
+        // *ahead* landed at a deadline hours out and never sounded at all, so
+        // in that direction this counted notes the promise above was not
+        // keeping. EventScheduler::kMaxScheduleHorizonUs now schedules those
+        // at the current block's `now` instead; EventScheduler::
+        // HorizonClampsFor is where they are counted as such.
         std::uint64_t notesBeforeClockLock = 0;
+        // A peer's first clock lock, which discards its transit history for
+        // the same reason a re-lock does: every sample above it was recorded
+        // as `trueTransit + (offsetPublished - offsetTrue)`, and before the
+        // first pong that error is the whole inter-machine clock difference.
+        // One inflating sample pins the playout target at kMaxPlayoutUs, and
+        // it comes down at 1ms per 2s.
+        //
+        // Once per occupancy, not once per lock edge: a re-lock zeroes the
+        // sample window, so the published flag reads false again for eight
+        // samples and an ungated edge would fire a second time there,
+        // throwing away history a jittery link had honestly re-earned.
+        //
+        // The edge is deliberately wider than the bug. The poison is the
+        // first round trip; first lock is up to ~2s later, so this also
+        // discards history measured against a good offset. The audio thread
+        // reads three published atomics and none of them can see the tighter
+        // edge, and the cost is bounded: growth is instant, so a slow link
+        // re-earns its target on its first late event.
+        std::uint64_t transitResetsOnFirstLock = 0;
         // The scheduler refused it: its queue is full, or it was late
         // enough to drop.
         std::uint64_t notesRejectedByScheduler = 0;
@@ -180,6 +228,10 @@ public:
         std::uint64_t notesFlushedOnPanic = 0;
         // Discarded by a re-lock flush, summed over every peer.
         std::uint64_t notesFlushedOnReLock = 0;
+        // The same branch also discards that peer's transit history, which has
+        // no counter of its own: it would read 1:1 with this one except for a
+        // peer holding no scheduler slot, and the branch's third effect, the
+        // all-notes-off, is uncounted for the same reason.
         std::uint64_t reLocksSeen = 0;
         // The same flush, for the far more common cause: a peer left, or
         // its slot was re-claimed by a different link.
@@ -201,7 +253,74 @@ public:
     // relaxed diagnostics-only contract, as NoteCrossing::DroppedCount.
     std::uint64_t LocalNotesDropped() const { return localNotesDropped_.load(std::memory_order_relaxed); }
 
+    // --- The diagnostics snapshot, and why it is pushed rather than read.
+    //
+    // Two of these numbers cannot be pulled at all. JitterBuffer keeps its
+    // histogram private, and its only playout-target accessor is
+    // PlayoutTargetUs, which *runs the shrink state machine* rather than
+    // reporting it - a reader polling that would drive the buffer instead of
+    // observing it. So the audio thread computes them itself, at its own
+    // cadence, and hands over a finished copy.
+    //
+    // That the race goes away too is the second benefit, not the first:
+    // because Percentile() is called here, Histogram64 is only ever touched
+    // by the thread that writes it, and nothing reads it out from under the
+    // callback. No new lock-free primitive, so no ADR (docs/RT_RULES.md) -
+    // the same reasoning NoteCrossing states for itself. ---
+
+    // One peer's row, keyed by its PeerRuntime slot - its index in
+    // DiagnosticsSnapshot::peers.
+    struct PeerDiagnostics {
+        // kNoPeer when the slot held nobody when this was taken, and then
+        // every other field is meaningless. Carried rather than implied by
+        // the index because link ids are recycled, so a row has to say which
+        // occupant it described.
+        jamn::net::PeerId peer = PeerRuntime::kNoPeer;
+        std::int64_t p99TransitUs = 0;
+        // As last evaluated, not as recomputed here. The shrink advances once
+        // per block regardless of arriving events (JitterBuffer::
+        // AdvanceShrinkClock), but only ever toward the currently computed
+        // P99 - so a peer that has gone quiet has its target decay toward the
+        // floor while its P99 ages out of the window and reads 0, rather than
+        // holding indefinitely. That pair still looks wrong at any one
+        // reading even though the target is moving; whoever renders it should
+        // say so.
+        std::int64_t playoutTargetUs = 0;
+        std::int64_t publishedOffsetUs = 0;
+        // Read with publishedOffsetUs and never without it: zero is a
+        // perfectly legitimate estimate as well as the never-locked value,
+        // and the number alone cannot tell the two apart.
+        bool offsetLocked = false;
+        std::size_t inboundDepth = 0;
+        std::uint64_t inboundDropped = 0;
+        std::uint64_t lateDrops = 0;
+    };
+
+    struct DiagnosticsSnapshot {
+        // The block time this was taken at, on the same timebase Service
+        // receives. Lets a reader tell a fresh snapshot from a session that
+        // stopped publishing.
+        std::int64_t nowUs = 0;
+        std::array<PeerDiagnostics, kMaxPeers> peers{};
+        // Whole-session, not per peer: the scheduler's queues are shared.
+        std::size_t scheduledCount = 0;
+        std::size_t heldCount = 0;
+        std::uint64_t notesRejectedByScheduler = 0;
+        std::uint64_t peersExhausted = 0;
+    };
+
+    // Message thread. Pops the oldest unread snapshot, if any. The producer
+    // publishes ~10Hz and refuses rather than overwrites when the ring is
+    // full, so a reader that wants the current state should drain to the last
+    // one it gets rather than render the first - and should keep draining
+    // whether or not it is displaying anything, since a ring left full serves
+    // its *oldest* four snapshots forever.
+    bool PopDiagnostics(DiagnosticsSnapshot& out) { return diagnostics_.Pop(out); }
+
 private:
+    // Audio thread, from Service, behind the kDiagnosticsIntervalUs gate.
+    void PublishDiagnostics(PeerRuntime* runtime, std::int64_t nowUs);
+
     AudioClock clock_;
     EventScheduler scheduler_;
     Stats stats_;
@@ -226,6 +345,12 @@ private:
     // the first block of a session looks like a re-lock on every slot
     // whose counter is not zero.
     std::array<bool, kMaxPeers> haveReLockGen_{};
+    // Whether this slot's occupant has ever been seen locked, so the first
+    // lock can fire once and never again. Audio-thread-owned, and cleared in
+    // the departure branch rather than whenever the flag drops: a re-lock
+    // resets ClockSync's window and the published flag reads false again for
+    // eight samples, so an edge-triggered latch would re-fire there.
+    std::array<bool, kMaxPeers> sawFirstLock_{};
     // Which peer was in each slot last block, so a departure can be
     // noticed. Starts as "nobody", which is what an unoccupied slot reads
     // as - so a slot's first peer arriving is not mistaken for a
@@ -235,6 +360,26 @@ private:
         initial.fill(PeerRuntime::kNoPeer);
         return initial;
     }();
+    // Last occupancy generation seen per slot, diffed alongside lastPeer_
+    // because the id alone cannot see a peer that left and rejoined the same
+    // slot between two blocks. No have-seen-it flag to match haveReLockGen_:
+    // a first-sight change here is already harmless, because the departure
+    // body only runs when lastPeer_ holds somebody.
+    std::array<std::uint32_t, kMaxPeers> lastOccupancyGen_{};
+
+    // Audio thread produces, message thread consumes - SPSC by construction,
+    // which is what keeps this the sanctioned primitive rather than a new
+    // one. A second producer (net-thread stats such as RTT) would make it
+    // MPSC and would need its own ring merged on the message thread, never a
+    // share of this one.
+    jamn::core::SpscRing<DiagnosticsSnapshot, kDiagnosticsCapacity> diagnostics_;
+    std::int64_t lastDiagnosticsUs_ = 0;
+    // Without it the first block's snapshot would wait a full interval,
+    // leaving a panel blank for its first tenth of a second for no reason.
+    bool haveDiagnosticsTime_ = false;
 };
+
+static_assert(std::is_trivially_copyable_v<AudioRuntime::DiagnosticsSnapshot>,
+              "a snapshot crosses an SpscRing by copy and is pushed on the audio thread - it must own no memory");
 
 }  // namespace jamn::engine

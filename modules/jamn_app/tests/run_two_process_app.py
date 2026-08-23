@@ -112,6 +112,22 @@ def main() -> int:
         elif "net thread cadence" not in (results[label].stdout or ""):
             failures.append(f"{label} reported no net thread cadence")
 
+    # The joining process must actually have joined. jamn_app exits 7 if it
+    # did not, so this is belt and braces - but the line is also the only
+    # place the assigned peer_id is visible, and a peer_id of 0 means the
+    # handshake silently did nothing while notes carried on regardless.
+    client_stdout = results["client"].stdout or ""
+    if "net session join: joined=1" not in client_stdout:
+        failures.append("client never completed its join handshake")
+    elif "peer_id=0 " in client_stdout:
+        failures.append("client joined but was assigned peer_id 0")
+    elif "other_peers=0 " in client_stdout:
+        # The host announces itself, so a joined client always knows at
+        # least one peer. Zero means it was never told about the host - the
+        # gap this line exists to catch, and one that is otherwise visible
+        # only to a person looking at a window.
+        failures.append("client joined but was never told about the host")
+
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}", file=sys.stderr)

@@ -7,8 +7,10 @@
 // case-sensitive, and exits 0 on an empty selection. A name-free tag would
 // make the acceptance command silently green.
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -84,6 +86,33 @@ NoteEvent NoteOn(std::uint8_t note) {
     return event;
 }
 
+// One NoteBurst packet built by hand rather than by a PeerRuntime, so the
+// event_seq is the test's to choose. That is the whole point: a real
+// sender's nextEventSeq_ is monotonic and never reset, so no arrangement of
+// PeerRuntimes can put a *second* peer's seq 0 onto a recycled link id.
+// Only the sender is synthetic - the packet still crosses the real
+// OnReceive -> HandleRealtimePacket -> HandleNoteBurst path, which is the
+// half the receiver-side bug lives in.
+std::vector<std::uint8_t> BurstPacket(std::uint8_t note, std::uint16_t eventSeq) {
+    std::array<std::uint8_t, 64> value{};
+    ByteWriter valueWriter(value.data(), value.size());
+    jamn::proto::NoteBurst burst;
+    burst.eventCount = 1;
+    burst.events[0] = NoteOn(note);
+    burst.events[0].eventSeq = eventSeq;
+    REQUIRE(jamn::proto::EncodeNoteBurst(burst, valueWriter));
+
+    std::array<std::uint8_t, 128> packet{};
+    ByteWriter packetWriter(packet.data(), packet.size());
+    jamn::proto::PacketHeader header;
+    header.bodyLen = static_cast<std::uint16_t>(4 + valueWriter.Position());
+    REQUIRE(jamn::proto::EncodePacketHeader(header, packetWriter));
+    REQUIRE(jamn::proto::WriteTlvHeader(packetWriter, static_cast<std::uint16_t>(jamn::proto::MessageType::kNoteBurst),
+                                        static_cast<std::uint16_t>(valueWriter.Position())));
+    REQUIRE(packetWriter.WriteBytes(value.data(), valueWriter.Position()));
+    return std::vector<std::uint8_t>(packet.begin(), packet.begin() + packetWriter.Position());
+}
+
 // The audio thread's side of the crossing, taken from the test thread.
 // There is no delivery callback to observe instead - the crossing is the
 // runtime's only exit for a remote note, so this is the shipping path.
@@ -102,6 +131,28 @@ std::size_t SlotOf(const PeerRuntime& runtime, PeerId peer) {
     }
     return PeerRuntime::kMaxPeers;
 }
+
+// Records the order ITransport's methods are called in, rather than
+// actually transporting anything - what the flush-call-site test below
+// needs and SimTransport cannot give it (SimTransport::Flush is a no-op and
+// Send delivers immediately regardless, so it can't distinguish a present
+// Flush call site from a missing one).
+class RecordingTransport : public jamn::net::ITransport {
+public:
+    bool Send(PeerId, Channel, const std::uint8_t*, std::size_t) override {
+        log.push_back("Send");
+        return true;
+    }
+    void Poll(std::int64_t) override { log.push_back("Poll"); }
+    void Flush() override { log.push_back("Flush"); }
+    void SetReceiveCallback(ReceiveCallback callback) override { receive = std::move(callback); }
+    void SetPeerEventCallback(PeerEventCallback callback) override { peerEvent = std::move(callback); }
+    void Disconnect(PeerId) override {}
+
+    std::vector<std::string> log;
+    ReceiveCallback receive;
+    PeerEventCallback peerEvent;
+};
 
 }  // namespace
 
@@ -266,6 +317,32 @@ TEST_CASE("peer runtime pings, answers a peer's ping with a pong, and locks that
     REQUIRE(nodes.b.PublishedOffsetUs(slotB) == -kClockOffsetUs);
 }
 
+TEST_CASE("peer runtime flushes the transport once per Service, after the sends it just queued",
+          "[engine][peer_runtime][fast]") {
+    // SimTransport can't stand in for this one - its Flush is a no-op and it
+    // delivers on Send anyway, so it cannot tell a present call site from a
+    // missing one. This is what actually caught the flush-asymmetry
+    // regression during development: reverting PeerRuntime::Service's
+    // transport_.Flush() call left every existing net-socket test green,
+    // including one driving the real loopback-clock backend, because none
+    // of them assert tightly enough on timing to notice a poll period's
+    // worth of extra bias. This one asserts the call order directly instead.
+    RecordingTransport transport;
+    PeerRuntime runtime(transport);
+    REQUIRE(transport.peerEvent);
+    transport.peerEvent(1, jamn::net::PeerEvent::kConnected);
+
+    transport.log.clear();
+    runtime.Service(0);
+
+    // A newly-connected peer has never been pinged, so SendDueClockPings
+    // sends immediately (peer_runtime.cpp:186-188) - proving Flush is
+    // observed after a real Send, not just after an empty Service call.
+    REQUIRE(std::find(transport.log.begin(), transport.log.end(), "Send") != transport.log.end());
+    REQUIRE(transport.log.back() == "Flush");
+    REQUIRE(std::count(transport.log.begin(), transport.log.end(), "Flush") == 1);
+}
+
 TEST_CASE("peer runtime says whether an offset is locked, since a zero offset is a real answer",
           "[engine][peer_runtime][fast]") {
     // Two peers on one machine genuinely have a zero offset, so the value
@@ -296,6 +373,7 @@ TEST_CASE("peer runtime reports a clock re-lock as a generation bump, never as s
     const std::size_t slot = SlotOf(nodes.a, 1);
     REQUIRE(slot < PeerRuntime::kMaxPeers);
     REQUIRE(nodes.a.ReLockGeneration(slot) == 0);
+    const std::int64_t offsetBefore = nodes.a.PublishedOffsetUs(slot);
 
     // A discontinuity well past kReLockThresholdUs - a peer's machine
     // waking from sleep, or its host restarting.
@@ -303,7 +381,70 @@ TEST_CASE("peer runtime reports a clock re-lock as a generation bump, never as s
     nodes.RunUntil(nodes.nowUs + 3'000'000);
 
     REQUIRE(nodes.a.ReLockGeneration(slot) >= 1);
+    // The bump is published after the offset it describes, so a reader that
+    // saw the bump is converting with the offset that caused it. This does
+    // not pin that interleaving - the sim is single-threaded, and TSan sees
+    // only atomics, so there is no race here to catch. What it pins is the
+    // deferral itself: the bump now rides a net-thread flag rather than
+    // firing inside AddSample, and a flag never set, never cleared, or
+    // skipped past would drop the bump or leave this offset unmoved beside
+    // it. Not the exact 1'000'000, because the re-lock re-converges from a
+    // single min-RTT sample rather than stepping.
+    REQUIRE(nodes.a.PublishedOffsetUs(slot) - offsetBefore > 900'000);
     // The counter is the whole of the net thread's response. Flushing held
     // notes is audio-thread work, so nothing here reached into a scheduler.
     REQUIRE(nodes.a.PeerCount() == 1);
+}
+
+TEST_CASE("peer runtime delivers a recycled link id's first note rather than deduping it against the previous occupant",
+          "[engine][peer_runtime][fast]") {
+    SimNetwork net(11);
+    SimTransport& ta = net.CreateNode(0);
+    SimTransport& tb = net.CreateNode(1);
+    PeerRuntime a(ta);
+
+    std::int64_t nowUs = 0;
+    auto pump = [&](int steps) {
+        for (int i = 0; i < steps; ++i) {
+            a.Service(nowUs);
+            net.Advance(kStepUs);
+            nowUs += kStepUs;
+        }
+    };
+
+    net.Connect(0, 1);
+    pump(2);
+    REQUIRE(a.PeerCount() == 1);
+
+    const std::vector<std::uint8_t> first = BurstPacket(64, 0);
+    REQUIRE(tb.Send(0, Channel::kRealtime, first.data(), first.size()));
+    pump(4);
+
+    // The first occupant's note must actually reach the dedupe ring. If it
+    // did not, nothing wrote slots[0] and the assertion at the end would
+    // pass on unfixed code - a churn test proving nothing.
+    REQUIRE(a.stats().notesDelivered == 1);
+    REQUIRE(Drain(a).size() == 1);
+
+    ta.Disconnect(1);
+    pump(4);
+    REQUIRE(a.PeerCount() == 0);
+
+    // The same link id, a different occupant. ENet derives a link's id from
+    // its slot index in the host's peer array and recycles that slot on
+    // reconnect, so this is the ordinary second connection, not a ninth peer.
+    net.Connect(0, 1);
+    pump(2);
+    REQUIRE(a.PeerCount() == 1);
+
+    const std::vector<std::uint8_t> second = BurstPacket(67, 0);
+    REQUIRE(tb.Send(0, Channel::kRealtime, second.data(), second.size()));
+    pump(4);
+
+    REQUIRE(a.stats().notesDelivered == 2);
+    const auto delivered = Drain(a);
+    REQUIRE(delivered.size() == 1);
+    REQUIRE(delivered[0].event.a == 67);
+    // No repeats were sent, so any dedupe at all is the stale ring speaking.
+    REQUIRE(a.stats().notesDeduped == 0);
 }

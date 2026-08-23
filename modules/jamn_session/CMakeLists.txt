@@ -2,6 +2,7 @@
 # reasoning as modules/jamn_dsp/CMakeLists.txt.
 add_library(jamn_session STATIC
     src/roster.cpp
+    src/session_client.cpp
     src/session_host.cpp
 )
 target_include_directories(jamn_session PUBLIC
@@ -20,6 +21,7 @@ target_compile_features(jamn_session PUBLIC cxx_std_20)
 if(BUILD_TESTING)
     add_executable(jamn_session_tests
         tests/roster_tests.cpp
+        tests/session_client_tests.cpp
         tests/session_host_tests.cpp
     )
     target_link_libraries(jamn_session_tests PRIVATE jamn_session Catch2::Catch2WithMain)
